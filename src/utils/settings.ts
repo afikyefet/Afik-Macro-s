@@ -37,6 +37,8 @@ export interface ExtensionSettings {
   autofillFields: Partial<Record<AutofillFieldKey, boolean>>;
   /** Never overwrite a field that already has a value. */
   autofillSkipFilled: boolean;
+  /** Attach the stored resume / cover letter to matching file inputs. */
+  autofillAttachFiles: boolean;
 
   /** Hostnames where autocomplete is disabled entirely. */
   autocompleteBlockedSites: string[];
@@ -53,6 +55,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autofillMode: "ask",
   autofillFields: {},
   autofillSkipFilled: true,
+  autofillAttachFiles: true,
   autocompleteBlockedSites: [],
   autofillBlockedSites: [],
 };

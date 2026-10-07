@@ -21,7 +21,7 @@ const manifest = {
     },
   ],
   host_permissions: ["*://*/*"],
-  permissions: ["storage", "contextMenus", "scripting", "activeTab"] as chrome.runtime.ManifestPermissions[],
+  permissions: ["storage", "contextMenus", "scripting", "activeTab", "unlimitedStorage"] as chrome.runtime.ManifestPermissions[],
   icons: {
     16: "icons/16.png",
     19: "icons/19.png",

@@ -19,7 +19,7 @@ async function updateContextMenu() {
   // Create parent menu item
   browser.contextMenus.create({
     id: CONTEXT_MENU_PARENT_ID,
-    title: "Macros",
+    title: "Snapkey",
     contexts: ["editable"],
   });
 
@@ -156,7 +156,7 @@ browser.runtime.onInstalled.addListener(() => {
  * Update context menu when storage changes
  */
 browser.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === "sync" && changes[STORAGE_KEY]) {
+  if (areaName === "local" && changes[STORAGE_KEY]) {
     console.log("Macros changed, updating context menu");
     updateContextMenu();
   }

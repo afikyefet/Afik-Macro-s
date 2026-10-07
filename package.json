@@ -1,14 +1,15 @@
 {
-  "name": "macro-manager",
-  "version": "1.0.0",
-  "displayName": "Macro Manager",
+  "name": "snapkey",
+  "version": "2.0.0",
+  "displayName": "Snapkey",
   "author": "Afik Yefet",
-  "description": "Manage and insert text/code macros via right-click context menu",
+  "description": "Snapkey — type less, apply faster. Text macros, smart suggestions and one-click job application autofill.",
   "type": "module",
   "scripts": {
     "build": "vite build",
     "watch": "vite build --watch --mode development --minify false",
     "dev": "vite",
+    "test": "vitest run --config tests/vitest.config.ts",
     "serve:firefox": "web-ext run --start-url \"about:debugging#/runtime/this-firefox\"  --source-dir ./dist/",
     "serve:chrome": "web-ext run -t chromium --start-url \"https://example.com\" --source-dir ./dist/"
   },
@@ -20,12 +21,13 @@
     "@types/react-dom": "^18.2.15",
     "@types/webextension-polyfill": "^0.10.6",
     "@vitejs/plugin-react": "^4.2.0",
+    "jsdom": "^25.0.1",
     "typescript": "^5.2.2",
     "vite": "^5.0.0",
+    "vitest": "^2.1.9",
     "web-ext": "^7.8.0"
   },
   "dependencies": {
-    "@vibe/core": "^3.81.1",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "webextension-polyfill": "^0.10.0"

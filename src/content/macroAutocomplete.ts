@@ -13,6 +13,7 @@ import {
   isSiteBlocked,
   type ExtensionSettings,
 } from '../utils/settings';
+import { BRAND, tokensCss } from '../brand/tokens';
 
 /** Message sent by the background worker when the "open-macro-suggestions" command fires. */
 export const OPEN_SUGGESTIONS_MESSAGE = 'macro-manager:open-suggestions';
@@ -24,6 +25,183 @@ const AUTOFILLED_ATTR = 'data-career-autofilled';
 const TEXT_INPUT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', '']);
 
 const GLOBAL_KEY = '__macroManagerAutocomplete__';
+
+/** Lightning glyph from the Snapkey logo (static markup). */
+const BOLT_SVG =
+  '<svg viewBox="0 0 128 128" width="16" height="16" aria-hidden="true"><path d="M74 14 30 72h30l-8 42 46-62H68z" fill="currentColor"/></svg>';
+
+/** Styles for the overlay layer (lives inside a shadow root). */
+const OVERLAY_CSS = `
+${tokensCss(':host')}
+:host { all: initial; }
+*, *::before, *::after { box-sizing: border-box; }
+
+.sk-overlay {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  min-width: min(320px, calc(100vw - 16px));
+  max-width: min(420px, calc(100vw - 16px));
+  max-height: 420px;
+  overflow: hidden;
+  background: var(--sk-glass);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+  border: 1px solid var(--sk-border);
+  border-radius: var(--sk-radius-lg);
+  box-shadow: var(--sk-shadow);
+  color: var(--sk-text);
+  font: 400 13px/1.4 var(--sk-font);
+  -webkit-font-smoothing: antialiased;
+  transform-origin: top left;
+  animation: sk-in 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.sk-overlay.sk-above { transform-origin: bottom left; }
+@keyframes sk-in {
+  from { opacity: 0; transform: scale(0.97) translateY(-2px); }
+  to { opacity: 1; transform: none; }
+}
+
+.sk-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 14px;
+  border-bottom: 1px solid var(--sk-border);
+  flex-shrink: 0;
+}
+.sk-wordmark {
+  font: 700 11px/1 var(--sk-font);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: var(--sk-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.sk-controls { display: flex; gap: 2px; }
+.sk-icon-btn {
+  all: unset;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--sk-radius-sm);
+  color: var(--sk-text-muted);
+  font: 400 16px/1 var(--sk-font);
+  cursor: pointer;
+}
+.sk-icon-btn:hover { background: var(--sk-surface-2); color: var(--sk-text); }
+
+.sk-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 340px;
+  overflow-y: auto;
+  padding: 6px;
+  scrollbar-width: thin;
+}
+.sk-item {
+  position: relative;
+  padding: 8px 10px 8px 14px;
+  border-radius: var(--sk-radius-sm);
+  cursor: pointer;
+}
+.sk-item + .sk-item { margin-top: 2px; }
+.sk-item.selected { background: var(--sk-accent-soft); }
+.sk-item.selected::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--sk-accent);
+}
+.sk-name {
+  font: 600 13px/1.35 var(--sk-font);
+  color: var(--sk-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sk-preview {
+  margin-top: 2px;
+  font: 400 11.5px/1.4 var(--sk-mono);
+  color: var(--sk-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sk-tags { display: flex; gap: 4px; margin-top: 6px; }
+.sk-tag {
+  padding: 1px 7px;
+  border-radius: var(--sk-radius-pill);
+  background: var(--sk-surface-2);
+  color: var(--sk-text-muted);
+  font: 500 10px/1.6 var(--sk-font);
+}
+
+.sk-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--sk-border);
+  color: var(--sk-text-muted);
+  font: 400 11px/1 var(--sk-font);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.sk-footer .sk-sep { opacity: 0.5; }
+kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 2px 5px;
+  border: 1px solid var(--sk-border-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--sk-surface-2);
+  color: var(--sk-text);
+  font: 500 10px/1.2 var(--sk-mono);
+  text-align: center;
+}
+
+.sk-overlay.minimized {
+  min-width: 0;
+  max-width: none;
+  padding: 0;
+  border-radius: var(--sk-radius-pill);
+}
+.sk-mini {
+  all: unset;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: #fff;
+  font: 700 15px/1 var(--sk-font);
+  background: var(--sk-gradient);
+  border-radius: var(--sk-radius-pill);
+}
+
+.sk-ghost {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  color: transparent;
+  background: transparent;
+}
+.sk-ghost .ghost-base { color: transparent; }
+.sk-ghost .ghost-suffix { color: var(--sk-text-muted); opacity: 0.75; }
+
+@media (prefers-reduced-motion: reduce) {
+  .sk-overlay { animation: none; }
+}
+`;
 
 interface AutocompleteState {
   active: boolean;
@@ -51,6 +229,7 @@ class MacroAutocomplete {
   private macrosCache: Macro[] = [];
   private cacheTimestamp = 0;
   private readonly CACHE_DURATION = 5000; // 5 seconds
+  private layerHost: HTMLElement | null = null;
   private overlayContainer: HTMLElement | null = null;
   private inlineSuggestionContainer: HTMLElement | null = null;
   private inlineSuggestionContent: HTMLElement | null = null;
@@ -71,7 +250,6 @@ class MacroAutocomplete {
   private readonly cleanups: Array<() => void> = [];
 
   constructor() {
-    this.injectStyles();
     this.loadMacros();
     this.setupEventListeners();
     this.setupStorageListeners();
@@ -94,222 +272,31 @@ class MacroAutocomplete {
     if (this.focusTimeout) clearTimeout(this.focusTimeout);
     if (this.repositionFrame) cancelAnimationFrame(this.repositionFrame);
     this.hideOverlay();
+    this.layerHost?.remove();
+    this.layerHost = null;
   }
 
   /**
-   * Inject CSS styles into the page
+   * Shadow-root layer that hosts the overlay and ghost text, so host-page CSS
+   * can't leak in (and ours can't leak out). Created lazily, re-attached if the
+   * page replaces its DOM.
    */
-  private injectStyles(): void {
-    // Check if styles already injected
-    if (document.getElementById('macro-autocomplete-styles')) {
-      return;
+  private getLayer(): ShadowRoot {
+    if (!this.layerHost) {
+      const host = document.createElement('snapkey-layer');
+      host.setAttribute('aria-live', 'off');
+      host.style.cssText =
+        'all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647; display: block;';
+      const root = host.attachShadow({ mode: 'open' });
+      const style = document.createElement('style');
+      style.textContent = OVERLAY_CSS;
+      root.appendChild(style);
+      this.layerHost = host;
     }
-
-    // Inject CSS as style tag (since overlay is in document body, not shadow DOM)
-    const style = document.createElement('style');
-    style.id = 'macro-autocomplete-styles';
-    style.textContent = `
-      .macro-suggestion-overlay {
-        position: fixed;
-        z-index: 999999;
-        background: white;
-        border: 1px solid #e0e0e0;
-        border-radius: 8px;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-        min-width: min(300px, calc(100vw - 16px));
-        max-width: min(400px, calc(100vw - 16px));
-        max-height: 400px;
-        box-sizing: border-box;
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-        font-size: 14px;
-        overflow: hidden;
-        display: flex;
-        flex-direction: column;
-      }
-      .suggestion-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 8px 12px;
-        border-bottom: 1px solid #e0e0e0;
-        background: #f8f9fa;
-        flex-shrink: 0;
-      }
-      .suggestion-title {
-        font-weight: 600;
-        color: #333;
-        font-size: 12px;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-      }
-      .close-button {
-        background: none;
-        border: none;
-        font-size: 20px;
-        line-height: 1;
-        cursor: pointer;
-        color: #666;
-        padding: 0;
-        width: 20px;
-        height: 20px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border-radius: 4px;
-      }
-      .close-button:hover {
-        background: #e0e0e0;
-        color: #333;
-      }
-      .suggestion-list {
-        overflow-y: auto;
-        max-height: 350px;
-        min-height: 0;
-        flex: 1 1 auto;
-      }
-      .suggestion-item {
-        padding: 10px 12px;
-        cursor: pointer;
-        border-bottom: 1px solid #f0f0f0;
-        transition: background-color 0.15s;
-      }
-      .suggestion-item:hover,
-      .suggestion-item.selected {
-        background: #f0f7ff;
-      }
-      .suggestion-item:last-child {
-        border-bottom: none;
-      }
-      .suggestion-name {
-        font-weight: 600;
-        color: #333;
-        margin-bottom: 4px;
-        font-size: 14px;
-      }
-      .suggestion-preview {
-        color: #666;
-        font-size: 12px;
-        margin-bottom: 4px;
-        line-height: 1.4;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .suggestion-tags {
-        display: flex;
-        gap: 4px;
-        flex-wrap: wrap;
-        margin-top: 4px;
-      }
-      .suggestion-tag {
-        background: #e9ecef;
-        color: #495057;
-        padding: 2px 6px;
-        border-radius: 3px;
-        font-size: 10px;
-        font-weight: 500;
-      }
-      .macro-suggestion-overlay.minimized {
-        min-width: auto;
-        max-width: none;
-        max-height: none;
-        background: transparent;
-        border: none;
-        box-shadow: none;
-        padding: 0;
-      }
-      .minimized-icon {
-        width: 32px;
-        height: 32px;
-        background: white;
-        border: 1px solid #e0e0e0;
-        border-radius: 50%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-        font-size: 18px;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
-        transition: all 0.2s ease;
-      }
-      .minimized-icon:hover {
-        background: #f8f9fa;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-        transform: scale(1.1);
-      }
-      .macro-inline-suggestion {
-        position: fixed;
-        z-index: 999998;
-        pointer-events: none;
-        color: transparent;
-        background: transparent;
-        overflow: hidden;
-        box-sizing: border-box;
-      }
-      .macro-inline-suggestion-content {
-        white-space: pre;
-      }
-      .macro-inline-suggestion .ghost-base {
-        color: transparent;
-      }
-      .macro-inline-suggestion .ghost-suffix {
-        color: rgba(60, 60, 60, 0.4);
-      }
-      @media (prefers-color-scheme: dark) {
-        .macro-suggestion-overlay {
-          background: #2d2d2d;
-          border-color: #404040;
-          color: #e0e0e0;
-        }
-        .suggestion-header {
-          background: #1f1f1f;
-          border-bottom-color: #404040;
-        }
-        .suggestion-title {
-          color: #e0e0e0;
-        }
-        .close-button {
-          color: #999;
-        }
-        .close-button:hover {
-          background: #404040;
-          color: #e0e0e0;
-        }
-        .suggestion-item {
-          border-bottom-color: #404040;
-        }
-        .suggestion-item:hover,
-        .suggestion-item.selected {
-          background: #1a3a5c;
-        }
-        .suggestion-name {
-          color: #e0e0e0;
-        }
-        .suggestion-preview {
-          color: #b0b0b0;
-        }
-        .suggestion-tag {
-          background: #404040;
-          color: #b0b0b0;
-        }
-        .macro-suggestion-overlay.minimized {
-          background: transparent;
-          border: none;
-        }
-        .minimized-icon {
-          background: #2d2d2d;
-          border-color: #404040;
-          color: #e0e0e0;
-        }
-        .minimized-icon:hover {
-          background: #404040;
-        }
-        .macro-inline-suggestion .ghost-suffix {
-          color: rgba(224, 224, 224, 0.4);
-        }
-      }
-    `;
-    (document.head || document.documentElement).appendChild(style);
+    if (!this.layerHost.isConnected) {
+      document.documentElement.appendChild(this.layerHost);
+    }
+    return this.layerHost.shadowRoot!;
   }
 
   /**
@@ -1015,10 +1002,11 @@ class MacroAutocomplete {
 
   private setSelectedIndex(index: number): void {
     this.state.selectedIndex = index;
-    const list = this.overlayContainer?.querySelector('.suggestion-list') as HTMLElement | null;
+    const list = this.overlayContainer?.querySelector('.sk-list') as HTMLElement | null;
     if (!list) return;
     Array.from(list.children).forEach((child, i) => {
       child.classList.toggle('selected', i === index);
+      child.setAttribute('aria-selected', String(i === index));
     });
     // Keep the selected item visible without scrolling the page
     const item = list.children[index] as HTMLElement | undefined;
@@ -1051,7 +1039,7 @@ class MacroAutocomplete {
     if (!element || !overlay) return;
 
     const MARGIN = 8;
-    const GAP = 4;
+    const GAP = 6;
     const rect = element.getBoundingClientRect();
     const vw = document.documentElement.clientWidth || window.innerWidth;
     const vh = document.documentElement.clientHeight || window.innerHeight;
@@ -1064,95 +1052,114 @@ class MacroAutocomplete {
     overlay.style.visibility = '';
     overlay.style.maxHeight = '';
 
-    const natural = overlay.getBoundingClientRect();
+    // offset* sizes ignore the scale-in animation transform
+    const naturalWidth = overlay.offsetWidth;
+    const naturalHeight = overlay.offsetHeight;
     const spaceBelow = vh - rect.bottom - GAP - MARGIN;
     const spaceAbove = rect.top - GAP - MARGIN;
     const MIN_USEFUL = 80;
 
     let top: number;
-    let height = natural.height;
+    let height = naturalHeight;
+    let above = false;
     if (height <= spaceBelow || (spaceBelow >= spaceAbove && spaceBelow >= MIN_USEFUL)) {
       height = Math.min(height, spaceBelow);
       top = rect.bottom + GAP;
     } else if (spaceAbove >= MIN_USEFUL) {
       height = Math.min(height, spaceAbove);
       top = rect.top - GAP - height;
+      above = true;
     } else {
       // Field fills the viewport: pin to the bottom edge
       height = Math.min(height, vh - 2 * MARGIN);
       top = vh - MARGIN - height;
     }
-    if (height < natural.height) {
+    if (height < naturalHeight) {
       overlay.style.maxHeight = `${Math.max(height, 40)}px`;
     }
+    overlay.classList.toggle('sk-above', above);
 
-    const left = Math.max(MARGIN, Math.min(rect.left, vw - natural.width - MARGIN));
+    const left = Math.max(MARGIN, Math.min(rect.left, vw - naturalWidth - MARGIN));
     overlay.style.top = `${Math.max(MARGIN, top)}px`;
     overlay.style.left = `${left}px`;
   }
 
+  private el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className: string,
+    text?: string
+  ): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
   /**
-   * Render overlay using DOM
+   * Get (or create) the overlay root. The root is reused across re-renders so the
+   * open animation plays once, not on every keystroke.
+   */
+  private ensureOverlayContainer(): HTMLElement {
+    if (this.overlayContainer?.isConnected) return this.overlayContainer;
+    const container = this.el('div', 'sk-overlay');
+    container.setAttribute('role', 'listbox');
+    container.setAttribute('aria-label', `${BRAND.name} suggestions`);
+    // Keep focus in the field when interacting with the overlay
+    container.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    // Stop clicks inside overlay from bubbling to the page
+    container.addEventListener('click', (e) => {
+      e.stopPropagation();
+    }, true);
+    this.getLayer().appendChild(container);
+    this.overlayContainer = container;
+    return container;
+  }
+
+  /**
+   * Render overlay using DOM (command-palette style)
    */
   private renderOverlay(): void {
-    // Remove existing overlay
-    if (this.overlayContainer) {
-      this.overlayContainer.remove();
-    }
+    const container = this.ensureOverlayContainer();
+    container.replaceChildren();
 
     // If minimized, render minimized icon
     if (this.isMinimized) {
-      this.renderMinimizedOverlay();
+      this.renderMinimizedOverlay(container);
       return;
     }
+    container.className = 'sk-overlay';
 
-    // Create container
-    this.overlayContainer = this.createOverlayContainer('macro-suggestion-overlay');
+    // Header: wordmark + controls
+    const header = this.el('div', 'sk-header');
+    header.appendChild(this.el('span', 'sk-wordmark', BRAND.name));
 
-    // Header
-    const header = document.createElement('div');
-    header.className = 'suggestion-header';
-    const title = document.createElement('span');
-    title.className = 'suggestion-title';
-    title.textContent = 'Macro Suggestions';
-
-    const controls = document.createElement('div');
-    controls.style.cssText = 'display: flex; gap: 8px; align-items: center;';
-
-    // Minimize button
-    const minimizeBtn = document.createElement('button');
+    const controls = this.el('div', 'sk-controls');
+    const minimizeBtn = this.el('button', 'sk-icon-btn', '−');
     minimizeBtn.type = 'button';
-    minimizeBtn.className = 'close-button';
-    minimizeBtn.textContent = '−';
     minimizeBtn.title = 'Minimize';
     minimizeBtn.onclick = (e) => {
       e.stopPropagation();
       this.toggleMinimize();
     };
 
-    // Close button
-    const closeBtn = document.createElement('button');
+    const closeBtn = this.el('button', 'sk-icon-btn', '×');
     closeBtn.type = 'button';
-    closeBtn.className = 'close-button';
-    closeBtn.textContent = '×';
-    closeBtn.title = 'Close (Esc) — Ctrl+Space to reopen';
+    closeBtn.title = `Close (Esc) — ${BRAND.shortcutHint} to reopen`;
     closeBtn.onclick = (e) => {
       e.stopPropagation();
       this.dismissOverlay();
     };
-
-    controls.appendChild(minimizeBtn);
-    controls.appendChild(closeBtn);
-    header.appendChild(title);
+    controls.append(minimizeBtn, closeBtn);
     header.appendChild(controls);
 
     // List
-    const list = document.createElement('div');
-    list.className = 'suggestion-list';
+    const list = this.el('div', 'sk-list');
 
     this.state.suggestions.forEach((macro, index) => {
-      const item = document.createElement('div');
-      item.className = `suggestion-item ${index === this.state.selectedIndex ? 'selected' : ''}`;
+      const item = this.el('div', `sk-item${index === this.state.selectedIndex ? ' selected' : ''}`);
+      item.setAttribute('role', 'option');
       item.onmouseenter = () => {
         if (this.state.selectedIndex !== index) this.setSelectedIndex(index);
       };
@@ -1170,71 +1177,49 @@ class MacroAutocomplete {
         }
       };
 
-      const name = document.createElement('div');
-      name.className = 'suggestion-name';
-      name.textContent = macro.name;
-
-      const preview = document.createElement('div');
-      preview.className = 'suggestion-preview';
-      preview.textContent = macro.content.length > 50 ? `${macro.content.substring(0, 50)}...` : macro.content;
-
-      item.appendChild(name);
-      item.appendChild(preview);
+      item.appendChild(this.el('div', 'sk-name', macro.name));
+      item.appendChild(this.el('div', 'sk-preview', macro.content.replace(/\s+/g, ' ').slice(0, 120)));
 
       if (macro.tags.length > 0) {
-        const tags = document.createElement('div');
-        tags.className = 'suggestion-tags';
-        macro.tags.slice(0, 2).forEach((tag) => {
-          const tagEl = document.createElement('span');
-          tagEl.className = 'suggestion-tag';
-          tagEl.textContent = tag;
-          tags.appendChild(tagEl);
-        });
+        const tags = this.el('div', 'sk-tags');
+        macro.tags.slice(0, 2).forEach((tag) => tags.appendChild(this.el('span', 'sk-tag', tag)));
         item.appendChild(tags);
       }
 
       list.appendChild(item);
     });
 
-    this.overlayContainer.appendChild(header);
-    this.overlayContainer.appendChild(list);
-    document.body.appendChild(this.overlayContainer);
+    // Footer: keyboard hints
+    const footer = this.el('div', 'sk-footer');
+    const hint = (keys: string[], label: string) => {
+      keys.forEach((k) => footer.appendChild(this.el('kbd', '', k)));
+      footer.appendChild(this.el('span', '', label));
+    };
+    hint(['↑', '↓'], 'navigate');
+    footer.appendChild(this.el('span', 'sk-sep', '·'));
+    hint(['↵'], 'insert');
+    footer.appendChild(this.el('span', 'sk-sep', '·'));
+    hint(['Esc'], 'close');
+
+    container.append(header, list, footer);
     this.positionOverlay();
     this.setSelectedIndex(this.state.selectedIndex);
-  }
-
-  private createOverlayContainer(className: string): HTMLElement {
-    const container = document.createElement('div');
-    container.className = className;
-    container.style.cssText = 'position: fixed; z-index: 999999; top: 0; left: 0;';
-    // Keep focus in the field when interacting with the overlay
-    container.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-    });
-    // Stop clicks inside overlay from bubbling to the page
-    container.addEventListener('click', (e) => {
-      e.stopPropagation();
-    }, true);
-    return container;
   }
 
   /**
    * Render minimized overlay (icon only)
    */
-  private renderMinimizedOverlay(): void {
-    this.overlayContainer = this.createOverlayContainer('macro-suggestion-overlay minimized');
-
-    const icon = document.createElement('div');
-    icon.className = 'minimized-icon';
-    icon.textContent = 'M';
-    icon.title = 'Click to expand macro suggestions';
+  private renderMinimizedOverlay(container: HTMLElement): void {
+    container.className = 'sk-overlay minimized';
+    const icon = this.el('button', 'sk-mini');
+    icon.type = 'button';
+    icon.innerHTML = BOLT_SVG;
+    icon.title = `Expand ${BRAND.name} suggestions`;
     icon.onclick = (e) => {
       e.stopPropagation();
       this.toggleMinimize();
     };
-
-    this.overlayContainer.appendChild(icon);
-    document.body.appendChild(this.overlayContainer);
+    container.appendChild(icon);
     this.positionOverlay();
   }
 
@@ -1288,12 +1273,10 @@ class MacroAutocomplete {
     }
 
     if (!this.inlineSuggestionContainer || !this.inlineSuggestionContent) {
-      this.inlineSuggestionContainer = document.createElement('div');
-      this.inlineSuggestionContainer.className = 'macro-inline-suggestion';
-      this.inlineSuggestionContent = document.createElement('div');
-      this.inlineSuggestionContent.className = 'macro-inline-suggestion-content';
+      this.inlineSuggestionContainer = this.el('div', 'sk-ghost');
+      this.inlineSuggestionContent = this.el('div', 'sk-ghost-content');
       this.inlineSuggestionContainer.appendChild(this.inlineSuggestionContent);
-      document.body.appendChild(this.inlineSuggestionContainer);
+      this.getLayer().appendChild(this.inlineSuggestionContainer);
     }
 
     const rect = element.getBoundingClientRect();
