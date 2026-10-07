@@ -11,14 +11,129 @@ import {
   saveMacro,
 } from "../../utils/storage";
 import { AVAILABLE_VARIABLES, processMacroVariables } from "../../utils/variables";
+import {
+  DEFAULT_SETTINGS,
+  getSettings,
+  isSiteBlocked,
+  onSettingsChanged,
+  updateSettings,
+  type AutocompleteTrigger,
+  type AutofillFieldKey,
+  type AutofillMode,
+  type ExtensionSettings,
+} from "../../utils/settings";
+import { CAREER_AUTOFILL_MESSAGES, type CareerAutofillFillResponse } from "../../utils/careerProfile";
 import "./App.css";
 
 type SortOrder = "usage" | "recent" | "alphabetical";
+
+const TRIGGER_OPTIONS: { value: AutocompleteTrigger; label: string; pill: string }[] = [
+  { value: "focus", label: "On focus", pill: "Opens on focus" },
+  { value: "typing", label: "While typing", pill: "Opens while typing" },
+  { value: "shortcut", label: "Ctrl+Space", pill: "Ctrl+Space only" },
+  { value: "off", label: "Off", pill: "Suggestions off" },
+];
+
+const AUTOFILL_MODE_OPTIONS: { value: AutofillMode; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "ask", label: "Ask first" },
+  { value: "off", label: "Off" },
+];
+
+const AUTOFILL_FIELDS: { key: AutofillFieldKey; label: string }[] = [
+  { key: "firstName", label: "First name" },
+  { key: "lastName", label: "Last name" },
+  { key: "fullName", label: "Full name" },
+  { key: "email", label: "Email" },
+  { key: "phone", label: "Phone" },
+  { key: "linkedin", label: "LinkedIn" },
+  { key: "website", label: "Website" },
+];
+
+type BlockListKey = "autocompleteBlockedSites" | "autofillBlockedSites";
+
+const normalizeHost = (host: string) => host.replace(/^www\./, "").toLowerCase();
+
+interface SegmentedProps<T extends string> {
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (value: T) => void;
+}
+
+function Segmented<T extends string>({ value, options, onChange }: SegmentedProps<T>) {
+  return (
+    <div className="segmented" role="radiogroup">
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          role="radio"
+          aria-checked={value === o.value}
+          className={`segmented-option ${value === o.value ? "active" : ""}`}
+          onClick={() => onChange(o.value)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+interface SwitchProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+  label?: string;
+}
+
+function Switch({ checked, onChange, disabled, label }: SwitchProps) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className={`switch ${checked ? "on" : ""}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="switch-knob" />
+    </button>
+  );
+}
+
+function BlockedSites({ sites, onRemove }: { sites: string[]; onRemove: (host: string) => void }) {
+  return (
+    <div className="blocked-sites">
+      <div className="blocked-sites-title">Disabled on</div>
+      {sites.length === 0 ? (
+        <div className="settings-hint">No sites yet. Use the toggles on the main screen to turn this off for a site.</div>
+      ) : (
+        <ul className="blocked-sites-list">
+          {sites.map((host) => (
+            <li key={host} className="blocked-site">
+              <span>{host}</span>
+              <button
+                type="button"
+                className="blocked-site-remove"
+                onClick={() => onRemove(host)}
+                title={`Re-enable on ${host}`}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 interface ToastState {
   open: boolean;
   message: string;
   type: "positive" | "negative" | "normal";
+  action?: { label: string; onClick: () => void };
 }
 
 function App() {
@@ -40,20 +155,48 @@ function App() {
   const [importText, setImportText] = useState("");
   const [importMerge, setImportMerge] = useState(true);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [autocompleteEnabled, setAutocompleteEnabled] = useState(true);
-  const [careerAutofillEnabled, setCareerAutofillEnabled] = useState(true);
+  const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
+  const [currentHost, setCurrentHost] = useState<string | null>(null);
+  const [activeTabId, setActiveTabId] = useState<number | null>(null);
+  const [isFilling, setIsFilling] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const toastTimerRef = useRef<number>();
 
-  const showToast = useCallback((message: string, type: "positive" | "negative" | "normal" = "normal") => {
-    setToast({ open: true, message, type });
-    setTimeout(() => setToast({ open: false, message: "", type: "normal" }), 3000);
-  }, []);
+  const showToast = useCallback(
+    (message: string, type: ToastState["type"] = "normal", action?: ToastState["action"]) => {
+      window.clearTimeout(toastTimerRef.current);
+      setToast({ open: true, message, type, action });
+      toastTimerRef.current = window.setTimeout(
+        () => setToast({ open: false, message: "", type: "normal" }),
+        action ? 5000 : 3000
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     loadMacros();
     loadTags();
-    loadSettings();
+  }, []);
+
+  useEffect(() => {
+    getSettings().then(setSettings);
+    return onSettingsChanged(setSettings);
+  }, []);
+
+  useEffect(() => {
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+      if (tab?.id !== undefined) setActiveTabId(tab.id);
+      try {
+        const url = new URL(tab?.url ?? "");
+        if (url.protocol === "http:" || url.protocol === "https:") {
+          setCurrentHost(normalizeHost(url.hostname));
+        }
+      } catch {
+        // chrome://, new tab, etc. have no usable hostname
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -112,9 +255,10 @@ function App() {
         if (isDialogOpen) handleCloseDialog();
         if (showImportModal) setShowImportModal(false);
         if (deleteConfirmId) setDeleteConfirmId(null);
+        if (showSettingsModal) setShowSettingsModal(false);
         return;
       }
-      if (isDialogOpen || showImportModal || deleteConfirmId) return;
+      if (isDialogOpen || showImportModal || deleteConfirmId || showSettingsModal) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((prev) => Math.min(prev + 1, filteredMacros.length - 1));
@@ -138,7 +282,7 @@ function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [filteredMacros, selectedIndex, isDialogOpen, showImportModal, deleteConfirmId]);
+  }, [filteredMacros, selectedIndex, isDialogOpen, showImportModal, deleteConfirmId, showSettingsModal]);
 
   const loadMacros = async () => {
     const loadedMacros = await getAllMacros();
@@ -150,26 +294,54 @@ function App() {
     setAllTags(tags);
   };
 
-  const loadSettings = async () => {
-    const result = await chrome.storage.sync.get([
-      "autocompleteEnabled",
-      "careerAutofillEnabled",
-    ]);
-    setAutocompleteEnabled(result.autocompleteEnabled !== false);
-    setCareerAutofillEnabled(result.careerAutofillEnabled !== false);
+  // Optimistic update; storage write fans out to content scripts via onSettingsChanged.
+  const patchSettings = (patch: Partial<ExtensionSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+    updateSettings(patch).catch((error) => {
+      console.error("Error saving settings:", error);
+      showToast("Failed to save settings", "negative");
+      getSettings().then(setSettings);
+    });
   };
 
-  const saveAutocompleteSetting = async (enabled: boolean) => {
-    await chrome.storage.sync.set({ autocompleteEnabled: enabled });
-    setAutocompleteEnabled(enabled);
-    showToast(enabled ? "Smart suggestions enabled" : "Smart suggestions disabled", "positive");
+  const setSiteBlocked = (key: BlockListKey, host: string, blocked: boolean) => {
+    const host_ = normalizeHost(host);
+    const list = settings[key].filter((h) => h !== host_);
+    patchSettings({ [key]: blocked ? [...list, host_] : list });
   };
 
-  const saveCareerAutofillSetting = async (enabled: boolean) => {
-    await chrome.storage.sync.set({ careerAutofillEnabled: enabled });
-    setCareerAutofillEnabled(enabled);
-    showToast(enabled ? "Career autofill enabled" : "Career autofill disabled", "positive");
+  // Manual fill works regardless of autofillMode; fails on pages without the content script.
+  const handleFillPage = async () => {
+    if (activeTabId === null) return;
+    setIsFilling(true);
+    try {
+      const res = (await chrome.tabs.sendMessage(activeTabId, {
+        type: CAREER_AUTOFILL_MESSAGES.FILL_NOW,
+      })) as CareerAutofillFillResponse | undefined;
+      const filled = res?.filled ?? 0;
+      if (filled > 0) {
+        showToast(`Filled ${filled} field${filled === 1 ? "" : "s"}`, "positive", {
+          label: "Undo",
+          onClick: async () => {
+            try {
+              await chrome.tabs.sendMessage(activeTabId, { type: CAREER_AUTOFILL_MESSAGES.UNDO });
+              showToast("Autofill undone");
+            } catch {
+              showToast("Couldn't undo on this page", "negative");
+            }
+          },
+        });
+      } else {
+        showToast("No matching fields on this page");
+      }
+    } catch {
+      showToast("Can't fill on this page", "negative");
+    } finally {
+      setIsFilling(false);
+    }
   };
+
+  const isFieldEnabled = (field: AutofillFieldKey) => settings.autofillFields[field] !== false;
 
   const handleOpenDialog = (macro?: Macro) => {
     if (macro) {
@@ -383,6 +555,56 @@ function App() {
         )}
       </div>
 
+      {/* Current-site quick controls */}
+      <div className="site-bar">
+        <div className="site-bar-top">
+          <span className="site-host" title={currentHost ?? undefined}>
+            {currentHost ?? "No website in this tab"}
+          </span>
+          <button
+            type="button"
+            className={`mode-pill mode-${settings.autocompleteTrigger}`}
+            onClick={() => setShowSettingsModal(true)}
+            title="Change when suggestions open"
+          >
+            {TRIGGER_OPTIONS.find((o) => o.value === settings.autocompleteTrigger)?.pill}
+          </button>
+        </div>
+        {currentHost && (
+          <button
+            type="button"
+            className="fill-page-btn"
+            onClick={handleFillPage}
+            disabled={isFilling || activeTabId === null}
+            title="Fill profile fields on this page now"
+          >
+            {isFilling ? "Filling…" : "Fill this page"}
+          </button>
+        )}
+        {currentHost && (
+          <div className="site-toggles">
+            <div className="site-toggle">
+              <span>Suggestions on this site</span>
+              <Switch
+                label="Suggestions on this site"
+                checked={!isSiteBlocked(settings.autocompleteBlockedSites, currentHost)}
+                disabled={settings.autocompleteTrigger === "off"}
+                onChange={(on) => setSiteBlocked("autocompleteBlockedSites", currentHost, !on)}
+              />
+            </div>
+            <div className="site-toggle">
+              <span>Autofill on this site</span>
+              <Switch
+                label="Autofill on this site"
+                checked={!isSiteBlocked(settings.autofillBlockedSites, currentHost)}
+                disabled={settings.autofillMode === "off"}
+                onChange={(on) => setSiteBlocked("autofillBlockedSites", currentHost, !on)}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Controls */}
       <div className="controls">
         <select
@@ -487,6 +709,20 @@ function App() {
       {toast.open && (
         <div className={`toast toast-${toast.type}`}>
           {toast.message}
+          {toast.action && (
+            <button
+              type="button"
+              className="toast-action"
+              onClick={() => {
+                const { onClick } = toast.action!;
+                window.clearTimeout(toastTimerRef.current);
+                setToast({ open: false, message: "", type: "normal" });
+                onClick();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
 
@@ -612,37 +848,115 @@ function App() {
 
       {showSettingsModal && (
         <div className="modal-overlay" onClick={() => setShowSettingsModal(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <h2 style={{ marginTop: 0 }}>Settings</h2>
-            <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div className="modal-content settings-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="settings-header">
+              <h2>Settings</h2>
+              <span className="settings-saved-hint">Changes save automatically</span>
+            </div>
+
+            <section className="settings-section">
+              <div className="settings-section-title">Suggestions popup opens</div>
+              <Segmented
+                value={settings.autocompleteTrigger}
+                options={TRIGGER_OPTIONS}
+                onChange={(autocompleteTrigger) => patchSettings({ autocompleteTrigger })}
+              />
+              <div className="settings-hint">
+                {settings.autocompleteTrigger === "focus" && "Shows macros as soon as you click into a field."}
+                {settings.autocompleteTrigger === "typing" && "Shows macros once you start typing in a field."}
+                {settings.autocompleteTrigger === "shortcut" && "Only opens when you press Ctrl+Space in a field."}
+                {settings.autocompleteTrigger === "off" && "The suggestions popup never opens."}
+              </div>
+              {settings.autocompleteTrigger === "typing" && (
+                <div className="settings-row">
+                  <span>Characters before opening</span>
+                  <input
+                    type="number"
+                    className="settings-number"
+                    min={1}
+                    max={10}
+                    value={settings.autocompleteMinChars}
+                    onChange={(e) => {
+                      const n = Math.round(Number(e.target.value));
+                      if (e.target.value !== "" && Number.isFinite(n)) {
+                        patchSettings({ autocompleteMinChars: Math.min(10, Math.max(1, n)) });
+                      }
+                    }}
+                  />
+                </div>
+              )}
+              <div className="settings-row">
                 <div>
-                  <div style={{ fontWeight: "500", marginBottom: "4px" }}>Auto-suggest & Tab Completion</div>
-                  <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>Show macro suggestions as you type</div>
+                  <div>Inline ghost suggestions</div>
+                  <div className="settings-hint">Grey completion text; press Tab to accept</div>
                 </div>
-                <input type="checkbox" checked={autocompleteEnabled} onChange={(e) => saveAutocompleteSetting(e.target.checked)} style={{ width: "20px", height: "20px", cursor: "pointer" }} />
+                <Switch
+                  label="Inline ghost suggestions"
+                  checked={settings.inlineSuggestions}
+                  onChange={(inlineSuggestions) => patchSettings({ inlineSuggestions })}
+                />
               </div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <div>
-                  <div style={{ fontWeight: "500", marginBottom: "4px" }}>Career Autofill</div>
-                  <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>Auto-fill job application forms when detected</div>
-                </div>
-                <input type="checkbox" checked={careerAutofillEnabled} onChange={(e) => saveCareerAutofillSetting(e.target.checked)} style={{ width: "20px", height: "20px", cursor: "pointer" }} />
+              <BlockedSites
+                sites={settings.autocompleteBlockedSites}
+                onRemove={(host) => setSiteBlocked("autocompleteBlockedSites", host, false)}
+              />
+            </section>
+
+            <section className="settings-section">
+              <div className="settings-section-title">Profile autofill</div>
+              <Segmented
+                value={settings.autofillMode}
+                options={AUTOFILL_MODE_OPTIONS}
+                onChange={(autofillMode) => patchSettings({ autofillMode })}
+              />
+              <div className="settings-hint">
+                {settings.autofillMode === "auto" && "Fills matching form fields automatically."}
+                {settings.autofillMode === "ask" && "Asks before filling a detected form."}
+                {settings.autofillMode === "off" && "Never fills forms."}
               </div>
-              <div style={{ marginTop: "8px", paddingTop: "16px", borderTop: "1px solid var(--border)" }}>
-                <div style={{ fontSize: "12px", fontWeight: "600", marginBottom: "8px" }}>Features:</div>
-                <div style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: "1.6" }}>
-                  • Type macro name and press Tab to expand<br />
-                  • See suggestions in a floating overlay<br />
-                  • Context-aware suggestions based on field type<br />
-                  • Keyboard navigation (Arrow keys, Enter, Esc)
-                </div>
+              <div className={`settings-fields ${settings.autofillMode === "off" ? "disabled" : ""}`}>
+                {AUTOFILL_FIELDS.map((f) => (
+                  <label key={f.key} className="settings-field">
+                    <input
+                      type="checkbox"
+                      checked={isFieldEnabled(f.key)}
+                      disabled={settings.autofillMode === "off"}
+                      onChange={(e) =>
+                        patchSettings({ autofillFields: { ...settings.autofillFields, [f.key]: e.target.checked } })
+                      }
+                    />
+                    {f.label}
+                  </label>
+                ))}
               </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "16px" }}>
-                <button onClick={() => setShowSettingsModal(false)} style={{ padding: "8px 16px", background: "transparent", border: "1px solid var(--border)", borderRadius: "8px", cursor: "pointer" }}>
-                  Close
-                </button>
+              <div className="settings-row">
+                <span>Don't overwrite filled fields</span>
+                <Switch
+                  label="Don't overwrite filled fields"
+                  checked={settings.autofillSkipFilled}
+                  disabled={settings.autofillMode === "off"}
+                  onChange={(autofillSkipFilled) => patchSettings({ autofillSkipFilled })}
+                />
               </div>
+              <BlockedSites
+                sites={settings.autofillBlockedSites}
+                onRemove={(host) => setSiteBlocked("autofillBlockedSites", host, false)}
+              />
+            </section>
+
+            <section className="settings-section">
+              <div className="settings-section-title">Tips</div>
+              <ul className="settings-tips">
+                <li>Type a macro name and press Tab to expand</li>
+                <li>Ctrl+Space opens suggestions in any mode except Off</li>
+                <li>Arrow keys, Enter and Esc navigate the popup</li>
+              </ul>
+            </section>
+
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setShowSettingsModal(false)}>
+                Done
+              </button>
             </div>
           </div>
         </div>

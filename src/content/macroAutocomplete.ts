@@ -6,6 +6,24 @@ import type { Macro } from '../types/macro';
 import { getAllMacros, incrementMacroUsage } from '../utils/storage';
 import { processMacroVariables } from '../utils/variables';
 import { analyzeFieldContext, matchMacroToContext, fuzzyMatch } from '../utils/context';
+import {
+  DEFAULT_SETTINGS,
+  getSettings,
+  onSettingsChanged,
+  isSiteBlocked,
+  type ExtensionSettings,
+} from '../utils/settings';
+
+/** Message sent by the background worker when the "open-macro-suggestions" command fires. */
+export const OPEN_SUGGESTIONS_MESSAGE = 'macro-manager:open-suggestions';
+
+/** Attribute set by career autofill on fields it filled. */
+const AUTOFILLED_ATTR = 'data-career-autofilled';
+
+/** Input types that accept free text (password/number/date/file/hidden/etc. are skipped). */
+const TEXT_INPUT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', '']);
+
+const GLOBAL_KEY = '__macroManagerAutocomplete__';
 
 interface AutocompleteState {
   active: boolean;
@@ -16,6 +34,8 @@ interface AutocompleteState {
   context: ReturnType<typeof analyzeFieldContext> | null;
   tabCompletionMatch: Macro | null;
 }
+
+type TextField = HTMLInputElement | HTMLTextAreaElement;
 
 class MacroAutocomplete {
   private state: AutocompleteState = {
@@ -28,30 +48,52 @@ class MacroAutocomplete {
     tabCompletionMatch: null,
   };
 
-  private macros: Macro[] = [];
   private macrosCache: Macro[] = [];
   private cacheTimestamp = 0;
   private readonly CACHE_DURATION = 5000; // 5 seconds
   private overlayContainer: HTMLElement | null = null;
   private inlineSuggestionContainer: HTMLElement | null = null;
   private inlineSuggestionContent: HTMLElement | null = null;
-  private isEnabled = true;
+  private settings: ExtensionSettings = DEFAULT_SETTINGS;
   private isInserting = false; // Flag to prevent overlay closing during insertion
-  private lastInputTime = 0; // Track timing of input events
-  private lastInputWasHuman = false; // Track if last input was human typing
-  private focusTimeout: number | null = null; // Timeout to delay overlay on focus
-  private isMinimized = false; // Whether overlay is minimized to icon
-  private dismissedForCurrentInput = false; // Whether user dismissed overlay for current input field
-  private userExpandedForCurrentInput = false; // Track user expansion per input
+  private lastKeyTime = 0; // Time of the last printable keystroke in a field
+  private composing = false; // IME composition in progress
+  private focusTimeout: number | null = null; // Timeout to delay overlay on focus ("focus" mode)
   private focusToken = 0; // Guard against stale focus timeouts
+  private isMinimized = false; // Whether overlay is minimized to icon
+  private userExpandedForCurrentInput = false; // Track user expansion per input
+  private openedExplicitly = false; // Overlay opened via shortcut/command
+  private selectionTouched = false; // User navigated the list (arrows) since it opened
+  private lastFocused: HTMLElement | null = null; // Last field that received focus
+  private dismissed = new WeakSet<HTMLElement>(); // Fields where the user dismissed the overlay
+  private repositionFrame: number | null = null;
+  private readonly abort = new AbortController();
+  private readonly cleanups: Array<() => void> = [];
 
   constructor() {
     this.injectStyles();
     this.loadMacros();
     this.setupEventListeners();
-    this.setupStorageListener();
-    this.setupMessageListener();
+    this.setupStorageListeners();
     this.loadSettings();
+  }
+
+  /**
+   * Remove every listener and DOM node owned by this instance
+   */
+  public destroy(): void {
+    this.abort.abort();
+    this.cleanups.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Extension context may already be gone
+      }
+    });
+    this.cleanups.length = 0;
+    if (this.focusTimeout) clearTimeout(this.focusTimeout);
+    if (this.repositionFrame) cancelAnimationFrame(this.repositionFrame);
+    this.hideOverlay();
   }
 
   /**
@@ -74,9 +116,10 @@ class MacroAutocomplete {
         border: 1px solid #e0e0e0;
         border-radius: 8px;
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-        min-width: 300px;
-        max-width: 400px;
+        min-width: min(300px, calc(100vw - 16px));
+        max-width: min(400px, calc(100vw - 16px));
         max-height: 400px;
+        box-sizing: border-box;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
         font-size: 14px;
         overflow: hidden;
@@ -90,6 +133,7 @@ class MacroAutocomplete {
         padding: 8px 12px;
         border-bottom: 1px solid #e0e0e0;
         background: #f8f9fa;
+        flex-shrink: 0;
       }
       .suggestion-title {
         font-weight: 600;
@@ -120,6 +164,8 @@ class MacroAutocomplete {
       .suggestion-list {
         overflow-y: auto;
         max-height: 350px;
+        min-height: 0;
+        flex: 1 1 auto;
       }
       .suggestion-item {
         padding: 10px 12px;
@@ -263,7 +309,7 @@ class MacroAutocomplete {
         }
       }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
   }
 
   /**
@@ -271,23 +317,65 @@ class MacroAutocomplete {
    */
   private async loadSettings(): Promise<void> {
     try {
-      const result = await chrome.storage.sync.get('autocompleteEnabled');
-      this.isEnabled = result.autocompleteEnabled !== false; // Default to true
+      this.applySettings(await getSettings());
     } catch (error) {
       console.error('Error loading settings:', error);
     }
   }
 
+  private applySettings(settings: ExtensionSettings): void {
+    this.settings = settings;
+    if (!this.isEnabledForPage()) {
+      this.hideOverlay();
+    }
+    if (!settings.inlineSuggestions) {
+      this.state.tabCompletionMatch = null;
+      this.clearInlineSuggestion();
+    }
+  }
+
+  /** Autocomplete is usable at all on this page (shortcut included). */
+  private isEnabledForPage(): boolean {
+    return (
+      this.settings.autocompleteTrigger !== 'off' &&
+      !isSiteBlocked(this.settings.autocompleteBlockedSites ?? [])
+    );
+  }
+
+  /** The overlay may open on its own (without an explicit shortcut) for this field. */
+  private canAutoOpen(element: HTMLElement): boolean {
+    return (
+      this.isEnabledForPage() &&
+      !this.dismissed.has(element) &&
+      !element.hasAttribute(AUTOFILLED_ATTR)
+    );
+  }
+
   /**
-   * Setup message listener for settings changes
+   * Setup storage + message listeners (macros, settings, background command)
    */
-  private setupMessageListener(): void {
-    // Listen for storage changes to update enabled state
-    chrome.storage.onChanged.addListener((changes) => {
-      if (changes.autocompleteEnabled) {
-        this.setEnabled(changes.autocompleteEnabled.newValue !== false);
+  private setupStorageListeners(): void {
+    const onStorage = (changes: Record<string, chrome.storage.StorageChange>) => {
+      if (changes.macros) {
+        this.loadMacros();
       }
-    });
+    };
+    chrome.storage.onChanged.addListener(onStorage);
+    this.cleanups.push(() => chrome.storage.onChanged.removeListener(onStorage));
+
+    this.cleanups.push(onSettingsChanged((settings) => this.applySettings(settings)));
+
+    const onMessage = (message: unknown) => {
+      if ((message as { type?: string } | null)?.type !== OPEN_SUGGESTIONS_MESSAGE) return;
+      // The command is broadcast to every frame; only the focused one reacts
+      if (!document.hasFocus()) return;
+      const element = this.getDeepActiveElement();
+      if (this.isEditableElement(element)) {
+        this.openExplicitly(element);
+      }
+    };
+    chrome.runtime.onMessage.addListener(onMessage);
+    this.cleanups.push(() => chrome.runtime.onMessage.removeListener(onMessage));
   }
 
   /**
@@ -295,8 +383,7 @@ class MacroAutocomplete {
    */
   private async loadMacros(): Promise<void> {
     try {
-      this.macros = await getAllMacros();
-      this.macrosCache = this.macros;
+      this.macrosCache = await getAllMacros();
       this.cacheTimestamp = Date.now();
     } catch (error) {
       console.error('Error loading macros:', error);
@@ -315,224 +402,280 @@ class MacroAutocomplete {
   }
 
   /**
-   * Setup storage listener to refresh macros when they change
+   * Add a document/window listener that is removed on destroy() and that
+   * tears the instance down if the extension was reloaded (orphaned script).
    */
-  private setupStorageListener(): void {
-    chrome.storage.onChanged.addListener((changes) => {
-      if (changes.macros) {
-        this.loadMacros();
-      }
-    });
+  private listen<K extends keyof DocumentEventMap>(
+    target: Document | Window,
+    type: K,
+    handler: (e: DocumentEventMap[K]) => void,
+    capture = false
+  ): void {
+    target.addEventListener(
+      type,
+      ((e: DocumentEventMap[K]) => {
+        if (!chrome.runtime?.id) {
+          this.destroy();
+          return;
+        }
+        handler(e);
+      }) as EventListener,
+      { capture, signal: this.abort.signal }
+    );
   }
 
   /**
    * Setup event listeners for input monitoring
    */
   private setupEventListeners(): void {
-    // Monitor focus on input fields
-    document.addEventListener('focusin', (e) => {
-      const target = e.target as HTMLElement;
-      if (this.isEditableElement(target)) {
-        // Reset state immediately for the newly focused element
-        this.state.currentElement = target;
-        this.state.context = analyzeFieldContext(target);
-        this.state.query = '';
-        this.dismissedForCurrentInput = false;
-        this.isMinimized = false;
-        this.userExpandedForCurrentInput = false;
-        this.clearInlineSuggestion();
-
-        this.focusToken += 1;
-        const token = this.focusToken;
-
-        // Delay overlay to avoid flicker on focus
-        if (this.focusTimeout) {
-          clearTimeout(this.focusTimeout);
-        }
-        this.focusTimeout = window.setTimeout(() => {
-          if (this.focusToken !== token) return;
-          if (document.activeElement !== target) return;
-          this.handleFocus(target);
-        }, 300); // 300ms delay to allow browser autocomplete to complete
-      }
-    });
-
-    // Monitor input events
-    document.addEventListener('input', (e) => {
-      const target = e.target as HTMLElement;
-      if (this.isEditableElement(target) && target === this.state.currentElement) {
-        // Detect if input is from human typing vs programmatic (autocomplete, paste, etc.)
-        const now = Date.now();
-        const timeSinceLastInput = now - this.lastInputTime;
-        const isHumanTyping = timeSinceLastInput > 50 && timeSinceLastInput < 2000; // Human typing is typically 50-2000ms between keystrokes
-        
-        // Check if this looks like browser autocomplete (rapid value change without recent typing)
-        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-          const valueLength = target.value.length;
-          const wasEmpty = (this.state.currentElement as HTMLInputElement | HTMLTextAreaElement)?.value.length === 0;
-          
-          // Browser autocomplete typically fills the field quickly when it's empty
-          if (wasEmpty && valueLength > 0 && !this.lastInputWasHuman && timeSinceLastInput > 100) {
-            // Likely browser autocomplete - don't show overlay
-            this.lastInputTime = now;
-            this.lastInputWasHuman = false;
-            return;
-          }
-        }
-        
-        this.lastInputTime = now;
-        this.lastInputWasHuman = isHumanTyping;
-        this.handleInput(target);
-      }
+    this.listen(document, 'focusin', (e) => this.onFocusIn(e));
+    this.listen(document, 'focusout', (e) => this.onFocusOut(e));
+    this.listen(document, 'input', (e) => this.onInput(e), true);
+    this.listen(document, 'keydown', (e) => this.onKeyDown(e), true);
+    this.listen(document, 'compositionstart', () => {
+      this.composing = true;
     }, true);
-    
-    // Monitor keyboard events to detect human typing
-    document.addEventListener('keydown', (e) => {
-      const target = e.target as HTMLElement;
-      if (this.isEditableElement(target) && target === this.state.currentElement) {
-        // Mark as human input if it's a printable character
-        if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete') {
-          this.lastInputWasHuman = true;
-          this.lastInputTime = Date.now();
-        }
-      }
+    this.listen(document, 'compositionend', () => {
+      this.composing = false;
+      this.lastKeyTime = Date.now();
     }, true);
-    
-    // Monitor paste events
-    document.addEventListener('paste', (e) => {
-      const target = e.target as HTMLElement;
-      if (this.isEditableElement(target) && target === this.state.currentElement) {
-        this.lastInputWasHuman = false; // Paste is not human typing
-        this.lastInputTime = Date.now();
-      }
-    }, true);
+    this.listen(document, 'mousedown', (e) => this.onPointerDownOutside(e), true);
+    this.listen(window, 'resize', () => this.scheduleReposition());
+    this.listen(window, 'scroll', () => this.scheduleReposition(), true);
+  }
 
-    // Monitor keyboard events
-    document.addEventListener('keydown', (e) => {
-      if (this.state.active && this.state.currentElement) {
-        this.handleKeyDown(e);
-      }
-    }, true);
+  /** Real event target, looking through open shadow roots. */
+  private getEventTarget(e: Event): HTMLElement | null {
+    const target = (e.composedPath?.()[0] ?? e.target) as EventTarget | null;
+    return target instanceof HTMLElement ? target : null;
+  }
 
-    // Close overlay on click outside
-    document.addEventListener('click', (e) => {
-      const target = e.target as Node;
-      const clickedInsideOverlay = this.overlayContainer?.contains(target);
-      // Don't close if clicking inside overlay or if insertion is in progress
-      if (this.state.active && !clickedInsideOverlay && !this.isInserting) {
-        this.hideOverlay();
-      }
-    }, true);
+  private getDeepActiveElement(): HTMLElement | null {
+    let active: Element | null = document.activeElement;
+    while (active?.shadowRoot?.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active instanceof HTMLElement ? active : null;
+  }
 
-    // Monitor blur
-    document.addEventListener('focusout', (e) => {
-      const target = e.target as HTMLElement;
-      if (target === this.state.currentElement) {
-        // Clear focus timeout if element loses focus
-        if (this.focusTimeout) {
-          clearTimeout(this.focusTimeout);
-          this.focusTimeout = null;
-        }
-        // Delay to allow click events on overlay and prevent closing during insertion
-        setTimeout(() => {
-          // Don't close if clicking on overlay or if insertion is in progress
-          const relatedTarget = (e as FocusEvent).relatedTarget as HTMLElement;
-          const clickedOverlay = relatedTarget && this.overlayContainer?.contains(relatedTarget);
-          if (document.activeElement !== this.state.currentElement && !clickedOverlay && !this.isInserting) {
-            this.hideOverlay();
-          }
-        }, 300);
-      }
-    });
-
-    window.addEventListener('resize', () => {
-      this.updateInlineSuggestion();
-    });
-
-    window.addEventListener('scroll', () => {
-      this.updateInlineSuggestion();
-      this.updateOverlay();
-    }, true);
+  private isFocused(element: HTMLElement): boolean {
+    return this.getDeepActiveElement() === element;
   }
 
   /**
-   * Check if element is editable
+   * Check if element is a free-text field we should assist with
    */
-  private isEditableElement(element: HTMLElement): boolean {
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+  private isEditableElement(element: EventTarget | null): element is HTMLElement {
+    if (element instanceof HTMLInputElement) {
+      return TEXT_INPUT_TYPES.has(element.type) && !element.readOnly && !element.disabled;
+    }
+    if (element instanceof HTMLTextAreaElement) {
       return !element.readOnly && !element.disabled;
     }
-    if (element.isContentEditable) {
-      return true;
+    return element instanceof HTMLElement && element.isContentEditable;
+  }
+
+  private isTextField(element: HTMLElement | null): element is TextField {
+    return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
+  }
+
+  /** Caret position; email/url-like inputs without selection API fall back to the end. */
+  private getCaret(element: TextField): { start: number; end: number } {
+    const start = element.selectionStart ?? element.value.length;
+    return { start, end: element.selectionEnd ?? start };
+  }
+
+  private setCaret(element: TextField, position: number): void {
+    try {
+      element.selectionStart = element.selectionEnd = position;
+    } catch {
+      // Input type doesn't support selection (e.g. email)
     }
-    return false;
+  }
+
+  private fieldHasValue(element: HTMLElement): boolean {
+    if (this.isTextField(element)) return element.value.length > 0;
+    return (element.textContent ?? '').trim().length > 0;
+  }
+
+  /** Make `element` the tracked field, resetting per-field state. */
+  private trackElement(element: HTMLElement): void {
+    if (this.state.currentElement === element) return;
+    this.hideOverlay();
+    this.state.currentElement = element;
+    this.state.context = analyzeFieldContext(element);
+    this.state.query = '';
+    this.isMinimized = false;
+    this.userExpandedForCurrentInput = false;
+  }
+
+  private onFocusIn(e: FocusEvent): void {
+    const target = this.getEventTarget(e);
+    if (!this.isEditableElement(target)) return;
+
+    // Focus returning to the same field (e.g. tab switch) is not a "refocus"
+    const isRefocus = target !== this.lastFocused;
+    this.lastFocused = target;
+    if (isRefocus) {
+      this.dismissed.delete(target);
+    }
+    this.trackElement(target);
+    this.clearInlineSuggestion();
+
+    if (this.focusTimeout) {
+      clearTimeout(this.focusTimeout);
+      this.focusTimeout = null;
+    }
+    if (this.settings.autocompleteTrigger === 'focus' && isRefocus) {
+      this.scheduleFocusOpen(target);
+    }
   }
 
   /**
-   * Handle focus on input field
+   * "focus" mode: open after a short delay if the field is still focused and empty
+   * (the delay lets browser autofill settle so we don't pop over filled fields)
    */
-  private handleFocus(element: HTMLElement): void {
-    if (!this.isEnabled) return;
-    if (element !== this.state.currentElement) return;
-    if (document.activeElement !== element) return;
-    
-    // Check if field already has value (might be from autocomplete)
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-      if (element.value.length > 0) {
-        // Field has value - wait a bit to see if it's from autocomplete
-        setTimeout(() => {
-          if (element !== this.state.currentElement) return;
-          if (document.activeElement !== element) return;
-          // If value changed after focus, it's likely autocomplete
-          if (element.value.length > 0 && !this.lastInputWasHuman) {
-            return; // Don't show overlay for autocompleted fields
-          }
-          // Only show overlay if field is empty or user is typing
-          if (element.value.length === 0 || this.lastInputWasHuman) {
-            this.updateSuggestions();
-          }
-        }, 500); // Wait 500ms to detect autocomplete
-        return;
-      }
+  private scheduleFocusOpen(element: HTMLElement): void {
+    this.focusToken += 1;
+    const token = this.focusToken;
+    this.focusTimeout = window.setTimeout(() => {
+      this.focusTimeout = null;
+      if (this.focusToken !== token) return;
+      if (this.state.currentElement !== element || !this.isFocused(element)) return;
+      if (this.settings.autocompleteTrigger !== 'focus' || !this.canAutoOpen(element)) return;
+      if (this.state.active || this.fieldHasValue(element)) return;
+      this.updateSuggestions(false);
+    }, 500);
+  }
+
+  private onFocusOut(e: FocusEvent): void {
+    const target = this.getEventTarget(e);
+    if (!target || target !== this.state.currentElement) return;
+    if (this.focusTimeout) {
+      clearTimeout(this.focusTimeout);
+      this.focusTimeout = null;
     }
-    
-    // Empty field - show suggestions after a short delay to avoid flicker
+    // Delay so clicks on the overlay and insertion can complete
     setTimeout(() => {
-      if (element !== this.state.currentElement) return;
-      if (document.activeElement !== element) return;
-      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-        if (element.value.length === 0) {
-          this.updateSuggestions();
-        }
-        return;
+      const element = this.state.currentElement;
+      if (element && !this.isFocused(element) && !this.isInserting) {
+        this.hideOverlay();
       }
-      this.updateSuggestions();
     }, 200);
   }
 
+  /** Was this input event produced by the user typing (not paste/autofill/script)? */
+  private isHumanInput(e: Event): boolean {
+    if (!e.isTrusted) return false;
+    const inputType = (e as InputEvent).inputType ?? '';
+    if (/^insertFrom|^insertReplacementText|^deleteByDrag|^history/.test(inputType)) {
+      return false;
+    }
+    return this.composing || Date.now() - this.lastKeyTime < 1000;
+  }
+
+  private onInput(e: Event): void {
+    if (this.isInserting) return;
+    const target = this.getEventTarget(e);
+    if (!this.isEditableElement(target)) return;
+    if (!this.isEnabledForPage()) return;
+    this.trackElement(target);
+
+    const human = this.isHumanInput(e);
+    this.state.query = this.getCurrentText(target);
+
+    if (!human) {
+      // Paste / autofill / programmatic change never opens or completes anything
+      this.state.tabCompletionMatch = null;
+      this.clearInlineSuggestion();
+      if (this.state.active) this.updateSuggestions(this.openedExplicitly);
+      return;
+    }
+
+    this.checkTabCompletion(this.state.query);
+
+    if (this.state.active) {
+      this.updateSuggestions(this.openedExplicitly);
+      return;
+    }
+    if (!this.canAutoOpen(target)) return;
+
+    const trigger = this.settings.autocompleteTrigger;
+    if (trigger === 'focus') {
+      this.updateSuggestions(false);
+    } else if (
+      trigger === 'typing' &&
+      this.state.query.trim().length >= Math.max(1, this.settings.autocompleteMinChars)
+    ) {
+      this.updateSuggestions(false);
+    }
+  }
+
+  private isShortcut(e: KeyboardEvent): boolean {
+    return (
+      e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey &&
+      (e.code === 'Space' || e.key === ' ')
+    );
+  }
+
+  private onKeyDown(e: KeyboardEvent): void {
+    const target = this.getEventTarget(e);
+    const inField = this.isEditableElement(target);
+
+    if (inField && this.isShortcut(e) && this.isEnabledForPage()) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.state.active && this.state.currentElement === target) {
+        this.hideOverlay();
+      } else {
+        this.openExplicitly(target);
+      }
+      return;
+    }
+
+    if (inField && !e.ctrlKey && !e.metaKey && !e.altKey &&
+        (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete')) {
+      this.lastKeyTime = Date.now();
+    }
+
+    if (!this.state.currentElement || target !== this.state.currentElement) return;
+
+    if (this.state.active) {
+      this.handleKeyDown(e);
+    } else if (e.key === 'Tab' && !e.shiftKey && this.inlineSuggestionContainer && this.state.tabCompletionMatch) {
+      e.preventDefault();
+      this.insertMacro(this.state.tabCompletionMatch);
+    }
+  }
+
+  /** Clicking anywhere other than the overlay or the field dismisses the overlay. */
+  private onPointerDownOutside(e: MouseEvent): void {
+    if (!this.state.active || this.isInserting) return;
+    const target = this.getEventTarget(e);
+    if (target && this.overlayContainer?.contains(target)) return;
+    if (target && this.state.currentElement?.contains(target)) return;
+    this.dismissOverlay();
+  }
+
   /**
-   * Handle input in field
+   * Open the overlay on explicit user request (Ctrl+Space / extension command)
    */
-  private handleInput(element: HTMLElement): void {
-    if (!this.isEnabled) return;
-
-    const query = this.getCurrentText(element);
-    this.state.query = query;
-
-    // Check for Tab completion match
-    this.checkTabCompletion(query);
-
-    // Update suggestions
-    this.updateSuggestions();
+  private openExplicitly(element: HTMLElement): void {
+    if (!this.isEnabledForPage()) return;
+    this.trackElement(element);
+    this.lastFocused = element;
+    this.dismissed.delete(element);
+    this.isMinimized = false;
+    this.state.query = this.getCurrentText(element);
+    this.updateSuggestions(true);
   }
 
   /**
    * Get current text from element
    */
   private getCurrentText(element: HTMLElement): string {
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-      const start = element.selectionStart || 0;
-      const value = element.value.substring(0, start);
+    if (this.isTextField(element)) {
+      const value = element.value.substring(0, this.getCaret(element).start);
       // Extract last word or phrase
       const words = value.split(/\s+/);
       return words[words.length - 1] || '';
@@ -544,8 +687,7 @@ class MacroAutocomplete {
         const textNode = range.startContainer;
         if (textNode.nodeType === Node.TEXT_NODE) {
           const text = textNode.textContent || '';
-          const offset = range.startOffset;
-          const beforeCursor = text.substring(0, offset);
+          const beforeCursor = text.substring(0, range.startOffset);
           const words = beforeCursor.split(/\s+/);
           return words[words.length - 1] || '';
         }
@@ -558,7 +700,12 @@ class MacroAutocomplete {
    * Check for Tab completion match
    */
   private checkTabCompletion(query: string): void {
-    if (!query || query.length < 2) {
+    const element = this.state.currentElement;
+    if (
+      !this.settings.inlineSuggestions ||
+      !query || query.length < 2 ||
+      (element && this.dismissed.has(element))
+    ) {
       this.state.tabCompletionMatch = null;
       this.updateInlineSuggestion();
       return;
@@ -574,18 +721,29 @@ class MacroAutocomplete {
   }
 
   /**
-   * Update suggestions based on current query and context
+   * Update suggestions based on current query and context.
+   * `explicit` = user asked for the list, so fall back to most-used macros.
    */
-  private async updateSuggestions(): Promise<void> {
-    // Don't show overlay if dismissed for current input
-    if (this.dismissedForCurrentInput) {
+  private async updateSuggestions(explicit: boolean): Promise<void> {
+    const element = this.state.currentElement;
+    if (!element) return;
+    if (!explicit && this.dismissed.has(element)) return;
+
+    const macros = await this.getMacros();
+    // Field/focus may have changed while loading
+    if (this.state.currentElement !== element) return;
+    if (!explicit && !this.state.active && this.dismissed.has(element)) return;
+
+    const query = this.state.query.toLowerCase().trim();
+
+    // Typing mode: drop the overlay once the word is shorter than the threshold
+    if (!explicit && query.length < Math.max(1, this.settings.autocompleteMinChars) &&
+        this.settings.autocompleteTrigger === 'typing') {
+      this.hideOverlay();
       return;
     }
 
-    const macros = await this.getMacros();
-    const query = this.state.query.toLowerCase().trim();
-
-    let filtered: Array<{ macro: Macro; score: number }> = [];
+    const filtered: Array<{ macro: Macro; score: number }> = [];
     const CONTEXT_THRESHOLD = 30; // Minimum score for empty query (requires strong context match)
     const MATCH_THRESHOLD = 20; // Minimum score for typed query
 
@@ -597,27 +755,20 @@ class MacroAutocomplete {
         const nameMatch = fuzzyMatch(query, macro.name);
         const contentMatch = fuzzyMatch(query, macro.content);
         score += Math.max(nameMatch, contentMatch * 0.5);
-      } else {
+      } else if (this.state.context) {
         // If no query, require strong context match (not just usage count)
-        if (this.state.context) {
-          score = matchMacroToContext(macro, this.state.context);
-          // Only boost with usage if we have a context match
-          if (score > 0) {
-            score += (macro.usageCount || 0) * 0.1;
-          }
-        } else {
-          // No context - don't show suggestions for empty query
-          score = 0;
+        score = matchMacroToContext(macro, this.state.context);
+        // Only boost with usage if we have a context match
+        if (score > 0) {
+          score += (macro.usageCount || 0) * 0.1;
         }
       }
 
-      // Context boost (only if we have a query)
-      if (query && this.state.context) {
-        score += matchMacroToContext(macro, this.state.context) * 0.3;
-      }
-
-      // Usage boost (only if we have a query)
       if (query) {
+        // Context + usage boost (only if we have a query)
+        if (this.state.context) {
+          score += matchMacroToContext(macro, this.state.context) * 0.3;
+        }
         score += (macro.usageCount || 0) * 0.05;
       }
 
@@ -630,65 +781,89 @@ class MacroAutocomplete {
 
     // Sort by score and limit results
     filtered.sort((a, b) => b.score - a.score);
-    this.state.suggestions = filtered.slice(0, 5).map((item) => item.macro);
-    this.state.selectedIndex = 0;
+    let suggestions = filtered.slice(0, 5).map((item) => item.macro);
+
+    // Explicit open with nothing typed: show the most-used macros
+    if (explicit && suggestions.length === 0 && !query) {
+      suggestions = [...macros]
+        .sort((a, b) => (b.usageCount || 0) - (a.usageCount || 0))
+        .slice(0, 5);
+    }
+
+    const prevIds = this.state.suggestions.map((m) => m.id).join('|');
+    this.state.suggestions = suggestions;
+    if (suggestions.map((m) => m.id).join('|') !== prevIds) {
+      this.state.selectedIndex = 0;
+      this.selectionTouched = false;
+    }
 
     // Show/hide overlay
-    if (this.state.suggestions.length > 0 && this.state.currentElement) {
-      this.showOverlay();
+    if (suggestions.length > 0) {
+      this.showOverlay(explicit);
     } else {
       this.hideOverlay();
     }
   }
 
   /**
-   * Handle keyboard events
+   * Handle keyboard events while the overlay is open
    */
   private handleKeyDown(e: KeyboardEvent): void {
-    if (!this.state.active || this.isMinimized) return;
+    if (!this.state.active) return;
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.dismissOverlay();
+      return;
+    }
+    if (this.isMinimized) return;
+
+    // Enter/Tab only accept when the user is clearly interacting with the list,
+    // so typing-triggered suggestions never swallow a form submit or newline.
+    const committed = this.openedExplicitly || this.selectionTouched;
+    const selected = this.state.suggestions[this.state.selectedIndex];
 
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
-        this.state.selectedIndex = Math.min(
-          this.state.selectedIndex + 1,
-          this.state.suggestions.length - 1
-        );
-        this.updateOverlay();
+        this.selectionTouched = true;
+        this.setSelectedIndex(Math.min(this.state.selectedIndex + 1, this.state.suggestions.length - 1));
         break;
 
       case 'ArrowUp':
         e.preventDefault();
-        this.state.selectedIndex = Math.max(this.state.selectedIndex - 1, 0);
-        this.updateOverlay();
+        this.selectionTouched = true;
+        this.setSelectedIndex(Math.max(this.state.selectedIndex - 1, 0));
         break;
 
       case 'Enter':
-        e.preventDefault();
-        if (this.state.suggestions[this.state.selectedIndex]) {
-          this.insertMacro(this.state.suggestions[this.state.selectedIndex]);
+        if (committed && selected && !e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.insertMacro(selected);
+        } else {
+          this.hideOverlay();
         }
         break;
 
       case 'Tab':
-        // Handle Tab completion
-        if (this.state.tabCompletionMatch && !e.shiftKey) {
+        if (e.shiftKey) break;
+        if (this.inlineSuggestionContainer && this.state.tabCompletionMatch) {
           e.preventDefault();
-          this.insertMacro(this.state.tabCompletionMatch, true);
+          this.insertMacro(this.state.tabCompletionMatch);
+        } else if (committed && selected) {
+          e.preventDefault();
+          this.insertMacro(selected);
         }
-        break;
-
-      case 'Escape':
-        e.preventDefault();
-        this.hideOverlay();
         break;
     }
   }
 
   /**
-   * Insert macro into current element
+   * Insert macro into current element, replacing the word being typed
    */
-  private async insertMacro(macro: Macro, isTabCompletion = false, elementOverride?: HTMLElement): Promise<void> {
+  private async insertMacro(macro: Macro, elementOverride?: HTMLElement): Promise<void> {
     // Use provided element or fall back to currentElement
     const element = elementOverride || this.state.currentElement;
     if (!element) {
@@ -697,77 +872,49 @@ class MacroAutocomplete {
 
     // Set flag to prevent overlay from closing during insertion
     this.isInserting = true;
+    const query = this.state.query;
 
     try {
       const processedContent = await processMacroVariables(macro.content);
 
-      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-        const start = element.selectionStart || 0;
-        const end = element.selectionEnd || 0;
+      if (this.isTextField(element)) {
         const value = element.value;
+        const { start, end } = this.getCaret(element);
+        const before = value.substring(0, start);
+        const replaceFrom =
+          query && before.toLowerCase().endsWith(query.toLowerCase()) ? start - query.length : start;
 
-        if (isTabCompletion && this.state.query) {
-          // Replace the query text with macro content
-          const queryStart = start - this.state.query.length;
-          const beforeQuery = value.substring(0, queryStart);
-          const afterSelection = value.substring(end);
-          element.value = beforeQuery + processedContent + afterSelection;
-          element.selectionStart = element.selectionEnd = queryStart + processedContent.length;
-        } else if (this.state.query && start > 0) {
-          // When clicking overlay, replace the query text if it exists
-          // The query is the last word/phrase before cursor (extracted by getCurrentText)
-          // Find where the query text starts by looking for it at the end of text before cursor
-          const textBeforeCursor = value.substring(0, start);
-          const queryLength = this.state.query.length;
-          
-          // Check if the query text appears at the end of text before cursor
-          if (textBeforeCursor.length >= queryLength) {
-            const potentialQuery = textBeforeCursor.substring(textBeforeCursor.length - queryLength);
-            // Match if exact match or if query is contained in the last part
-            if (potentialQuery.toLowerCase() === this.state.query.toLowerCase() ||
-                textBeforeCursor.toLowerCase().endsWith(this.state.query.toLowerCase())) {
-              const queryStart = start - queryLength;
-              const beforeQuery = value.substring(0, queryStart);
-              const afterSelection = value.substring(end);
-              element.value = beforeQuery + processedContent + afterSelection;
-              element.selectionStart = element.selectionEnd = queryStart + processedContent.length;
-            } else {
-              // Insert at cursor
-              element.value = value.substring(0, start) + processedContent + value.substring(end);
-              element.selectionStart = element.selectionEnd = start + processedContent.length;
-            }
-          } else {
-            // Insert at cursor
-            element.value = value.substring(0, start) + processedContent + value.substring(end);
-            element.selectionStart = element.selectionEnd = start + processedContent.length;
-          }
-        } else {
-          // Insert at cursor
-          element.value = value.substring(0, start) + processedContent + value.substring(end);
-          element.selectionStart = element.selectionEnd = start + processedContent.length;
-        }
+        element.value = value.substring(0, replaceFrom) + processedContent + value.substring(end);
+        this.setCaret(element, replaceFrom + processedContent.length);
 
         element.dispatchEvent(new Event('input', { bubbles: true }));
         element.dispatchEvent(new Event('change', { bubbles: true }));
         element.focus();
       } else if (element.isContentEditable) {
+        element.focus();
         const selection = window.getSelection();
         if (selection && selection.rangeCount > 0) {
           const range = selection.getRangeAt(0);
-          if (isTabCompletion && this.state.query) {
-            // Delete query text
-            const queryStart = range.startOffset - this.state.query.length;
-            range.setStart(range.startContainer, Math.max(0, queryStart));
-            range.deleteContents();
-          } else {
-            range.deleteContents();
+          const node = range.startContainer;
+          if (
+            query && range.collapsed && node.nodeType === Node.TEXT_NODE &&
+            (node.textContent || '').substring(0, range.startOffset).toLowerCase().endsWith(query.toLowerCase())
+          ) {
+            // Select the typed word so it gets replaced
+            range.setStart(node, range.startOffset - query.length);
+            selection.removeAllRanges();
+            selection.addRange(range);
           }
-          range.insertNode(document.createTextNode(processedContent));
-          range.collapse(false);
-          selection.removeAllRanges();
-          selection.addRange(range);
+          // execCommand keeps undo history and works with rich editors
+          if (!document.execCommand('insertText', false, processedContent)) {
+            range.deleteContents();
+            range.insertNode(document.createTextNode(processedContent));
+            range.collapse(false);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            element.dispatchEvent(new Event('input', { bubbles: true }));
+          }
         }
-        element.dispatchEvent(new Event('input', { bubbles: true }));
       }
 
       // Track usage
@@ -781,7 +928,7 @@ class MacroAutocomplete {
       // Clear insertion flag
       this.isInserting = false;
       // Restore focus to the input element
-      if (element && (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+      if (this.isTextField(element)) {
         element.focus();
       }
     }
@@ -794,7 +941,7 @@ class MacroAutocomplete {
     if (!this.state.context) return;
 
     const contextKey = `${this.state.context.domain}:${this.state.context.fieldType}`;
-    
+
     // Use storage utility to track context
     const { trackMacroContextUsage } = await import('../utils/storage');
     await trackMacroContextUsage(
@@ -811,16 +958,20 @@ class MacroAutocomplete {
   /**
    * Show overlay with suggestions
    */
-  private showOverlay(): void {
-    if (!this.state.currentElement) return;
-    if (document.activeElement !== this.state.currentElement) return;
+  private showOverlay(explicit: boolean): void {
+    const element = this.state.currentElement;
+    if (!element || !this.isFocused(element)) return;
 
+    if (!this.state.active) {
+      this.openedExplicitly = explicit;
+    } else if (explicit) {
+      this.openedExplicitly = true;
+    }
     this.state.active = true;
-    if (!this.userExpandedForCurrentInput) {
+    if (!this.userExpandedForCurrentInput && explicit) {
       this.isMinimized = false;
     }
-    const position = this.calculatePosition(this.state.currentElement);
-    this.renderOverlay(position);
+    this.renderOverlay();
   }
 
   /**
@@ -829,6 +980,8 @@ class MacroAutocomplete {
   private hideOverlay(): void {
     this.state.active = false;
     this.state.tabCompletionMatch = null;
+    this.openedExplicitly = false;
+    this.selectionTouched = false;
     if (this.overlayContainer) {
       this.overlayContainer.remove();
       this.overlayContainer = null;
@@ -837,10 +990,13 @@ class MacroAutocomplete {
   }
 
   /**
-   * Dismiss overlay for current input (user clicked close)
+   * Dismiss overlay for current input (Esc / close button / click away).
+   * It stays closed on this field until refocus or an explicit shortcut.
    */
   private dismissOverlay(): void {
-    this.dismissedForCurrentInput = true;
+    if (this.state.currentElement) {
+      this.dismissed.add(this.state.currentElement);
+    }
     this.hideOverlay();
   }
 
@@ -852,37 +1008,93 @@ class MacroAutocomplete {
     if (!this.isMinimized) {
       this.userExpandedForCurrentInput = true;
     }
-    if (this.state.active && this.state.currentElement) {
-      const position = this.calculatePosition(this.state.currentElement);
-      this.renderOverlay(position);
+    if (this.state.active) {
+      this.renderOverlay();
     }
   }
 
-  /**
-   * Update overlay position and content
-   */
-  private updateOverlay(): void {
-    if (this.state.active && this.state.currentElement) {
-      const position = this.calculatePosition(this.state.currentElement);
-      this.renderOverlay(position);
+  private setSelectedIndex(index: number): void {
+    this.state.selectedIndex = index;
+    const list = this.overlayContainer?.querySelector('.suggestion-list') as HTMLElement | null;
+    if (!list) return;
+    Array.from(list.children).forEach((child, i) => {
+      child.classList.toggle('selected', i === index);
+    });
+    // Keep the selected item visible without scrolling the page
+    const item = list.children[index] as HTMLElement | undefined;
+    if (item) {
+      const top = item.offsetTop - list.offsetTop;
+      if (top < list.scrollTop) {
+        list.scrollTop = top;
+      } else if (top + item.offsetHeight > list.scrollTop + list.clientHeight) {
+        list.scrollTop = top + item.offsetHeight - list.clientHeight;
+      }
     }
   }
 
+  private scheduleReposition(): void {
+    if (this.repositionFrame !== null) return;
+    this.repositionFrame = requestAnimationFrame(() => {
+      this.repositionFrame = null;
+      this.updateInlineSuggestion();
+      this.positionOverlay();
+    });
+  }
+
   /**
-   * Calculate overlay position relative to input field
+   * Place the overlay below the field, or above it when there is more room there.
+   * Never covers the field and is clamped to the viewport.
    */
-  private calculatePosition(element: HTMLElement): { top: number; left: number } {
+  private positionOverlay(): void {
+    const element = this.state.currentElement;
+    const overlay = this.overlayContainer;
+    if (!element || !overlay) return;
+
+    const MARGIN = 8;
+    const GAP = 4;
     const rect = element.getBoundingClientRect();
-    return {
-      top: rect.bottom + 4,
-      left: rect.left,
-    };
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+
+    // Field scrolled out of view: hide until it comes back
+    if (rect.bottom < 0 || rect.top > vh || (rect.width === 0 && rect.height === 0)) {
+      overlay.style.visibility = 'hidden';
+      return;
+    }
+    overlay.style.visibility = '';
+    overlay.style.maxHeight = '';
+
+    const natural = overlay.getBoundingClientRect();
+    const spaceBelow = vh - rect.bottom - GAP - MARGIN;
+    const spaceAbove = rect.top - GAP - MARGIN;
+    const MIN_USEFUL = 80;
+
+    let top: number;
+    let height = natural.height;
+    if (height <= spaceBelow || (spaceBelow >= spaceAbove && spaceBelow >= MIN_USEFUL)) {
+      height = Math.min(height, spaceBelow);
+      top = rect.bottom + GAP;
+    } else if (spaceAbove >= MIN_USEFUL) {
+      height = Math.min(height, spaceAbove);
+      top = rect.top - GAP - height;
+    } else {
+      // Field fills the viewport: pin to the bottom edge
+      height = Math.min(height, vh - 2 * MARGIN);
+      top = vh - MARGIN - height;
+    }
+    if (height < natural.height) {
+      overlay.style.maxHeight = `${Math.max(height, 40)}px`;
+    }
+
+    const left = Math.max(MARGIN, Math.min(rect.left, vw - natural.width - MARGIN));
+    overlay.style.top = `${Math.max(MARGIN, top)}px`;
+    overlay.style.left = `${left}px`;
   }
 
   /**
    * Render overlay using DOM
    */
-  private renderOverlay(position: { top: number; left: number }): void {
+  private renderOverlay(): void {
     // Remove existing overlay
     if (this.overlayContainer) {
       this.overlayContainer.remove();
@@ -890,23 +1102,12 @@ class MacroAutocomplete {
 
     // If minimized, render minimized icon
     if (this.isMinimized) {
-      this.renderMinimizedOverlay(position);
+      this.renderMinimizedOverlay();
       return;
     }
 
     // Create container
-    this.overlayContainer = document.createElement('div');
-    this.overlayContainer.className = 'macro-suggestion-overlay';
-    this.overlayContainer.style.cssText = `
-      position: fixed;
-      z-index: 999999;
-      top: ${position.top}px;
-      left: ${position.left}px;
-    `;
-    // Stop clicks inside overlay from bubbling to document
-    this.overlayContainer.addEventListener('click', (e) => {
-      e.stopPropagation();
-    }, true);
+    this.overlayContainer = this.createOverlayContainer('macro-suggestion-overlay');
 
     // Header
     const header = document.createElement('div');
@@ -914,12 +1115,13 @@ class MacroAutocomplete {
     const title = document.createElement('span');
     title.className = 'suggestion-title';
     title.textContent = 'Macro Suggestions';
-    
+
     const controls = document.createElement('div');
     controls.style.cssText = 'display: flex; gap: 8px; align-items: center;';
-    
+
     // Minimize button
     const minimizeBtn = document.createElement('button');
+    minimizeBtn.type = 'button';
     minimizeBtn.className = 'close-button';
     minimizeBtn.textContent = '−';
     minimizeBtn.title = 'Minimize';
@@ -927,17 +1129,18 @@ class MacroAutocomplete {
       e.stopPropagation();
       this.toggleMinimize();
     };
-    
+
     // Close button
     const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
     closeBtn.className = 'close-button';
     closeBtn.textContent = '×';
-    closeBtn.title = 'Close';
+    closeBtn.title = 'Close (Esc) — Ctrl+Space to reopen';
     closeBtn.onclick = (e) => {
       e.stopPropagation();
       this.dismissOverlay();
     };
-    
+
     controls.appendChild(minimizeBtn);
     controls.appendChild(closeBtn);
     header.appendChild(title);
@@ -951,8 +1154,7 @@ class MacroAutocomplete {
       const item = document.createElement('div');
       item.className = `suggestion-item ${index === this.state.selectedIndex ? 'selected' : ''}`;
       item.onmouseenter = () => {
-        this.state.selectedIndex = index;
-        this.updateOverlay();
+        if (this.state.selectedIndex !== index) this.setSelectedIndex(index);
       };
       // Use mousedown instead of click to fire before focusout
       item.onmousedown = (e) => {
@@ -963,7 +1165,7 @@ class MacroAutocomplete {
         if (elementToUse) {
           // Use setTimeout to ensure mousedown completes before insertion
           setTimeout(() => {
-            this.insertMacro(macro, false, elementToUse);
+            this.insertMacro(macro, elementToUse);
           }, 0);
         }
       };
@@ -997,38 +1199,43 @@ class MacroAutocomplete {
     this.overlayContainer.appendChild(header);
     this.overlayContainer.appendChild(list);
     document.body.appendChild(this.overlayContainer);
+    this.positionOverlay();
+    this.setSelectedIndex(this.state.selectedIndex);
+  }
 
-    // Scroll selected into view
-    const selectedItem = list.children[this.state.selectedIndex] as HTMLElement;
-    if (selectedItem) {
-      selectedItem.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    }
+  private createOverlayContainer(className: string): HTMLElement {
+    const container = document.createElement('div');
+    container.className = className;
+    container.style.cssText = 'position: fixed; z-index: 999999; top: 0; left: 0;';
+    // Keep focus in the field when interacting with the overlay
+    container.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    // Stop clicks inside overlay from bubbling to the page
+    container.addEventListener('click', (e) => {
+      e.stopPropagation();
+    }, true);
+    return container;
   }
 
   /**
    * Render minimized overlay (icon only)
    */
-  private renderMinimizedOverlay(position: { top: number; left: number }): void {
-    this.overlayContainer = document.createElement('div');
-    this.overlayContainer.className = 'macro-suggestion-overlay minimized';
-    this.overlayContainer.style.cssText = `
-      position: fixed;
-      z-index: 999999;
-      top: ${position.top}px;
-      left: ${position.left}px;
-    `;
-    
+  private renderMinimizedOverlay(): void {
+    this.overlayContainer = this.createOverlayContainer('macro-suggestion-overlay minimized');
+
     const icon = document.createElement('div');
     icon.className = 'minimized-icon';
-    icon.innerHTML = 'M';
+    icon.textContent = 'M';
     icon.title = 'Click to expand macro suggestions';
     icon.onclick = (e) => {
       e.stopPropagation();
       this.toggleMinimize();
     };
-    
+
     this.overlayContainer.appendChild(icon);
     document.body.appendChild(this.overlayContainer);
+    this.positionOverlay();
   }
 
   /**
@@ -1036,11 +1243,13 @@ class MacroAutocomplete {
    */
   private updateInlineSuggestion(): void {
     const element = this.state.currentElement;
-    if (!this.isEnabled || this.dismissedForCurrentInput) {
-      this.clearInlineSuggestion();
-      return;
-    }
-    if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+    if (
+      !this.settings.inlineSuggestions ||
+      !this.isEnabledForPage() ||
+      !this.isTextField(element) ||
+      this.dismissed.has(element) ||
+      !this.isFocused(element)
+    ) {
       this.clearInlineSuggestion();
       return;
     }
@@ -1051,8 +1260,7 @@ class MacroAutocomplete {
     }
 
     const value = element.value;
-    const start = element.selectionStart ?? value.length;
-    const end = element.selectionEnd ?? start;
+    const { start, end } = this.getCaret(element);
     if (start !== end) {
       this.clearInlineSuggestion();
       return;
@@ -1136,29 +1344,17 @@ class MacroAutocomplete {
       this.inlineSuggestionContent = null;
     }
   }
-
-  /**
-   * Enable/disable autocomplete
-   */
-  public setEnabled(enabled: boolean): void {
-    this.isEnabled = enabled;
-    if (!enabled) {
-      this.hideOverlay();
-      this.clearInlineSuggestion();
-    }
-  }
 }
 
-// Initialize autocomplete
-let autocompleteInstance: MacroAutocomplete | null = null;
+// Initialize autocomplete (one instance per frame, even if the script is injected twice)
+type AutocompleteWindow = Window & { [GLOBAL_KEY]?: MacroAutocomplete };
 
 export function initializeAutocomplete(): void {
-  if (!autocompleteInstance) {
-    autocompleteInstance = new MacroAutocomplete();
-  }
+  const win = window as AutocompleteWindow;
+  win[GLOBAL_KEY]?.destroy();
+  win[GLOBAL_KEY] = new MacroAutocomplete();
 }
 
 export function getAutocompleteInstance(): MacroAutocomplete | null {
-  return autocompleteInstance;
+  return (window as AutocompleteWindow)[GLOBAL_KEY] ?? null;
 }
-

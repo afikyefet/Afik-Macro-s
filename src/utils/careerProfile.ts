@@ -9,7 +9,21 @@ export interface CareerProfile {
 }
 
 export const CAREER_PROFILE_KEY = "careerProfile";
-export const CAREER_AUTOFILL_ENABLED_KEY = "careerAutofillEnabled";
+
+/**
+ * Messages the popup can send to the active tab's content script
+ * (chrome.tabs.sendMessage(tabId, { type })).
+ * FILL_NOW responds with { filled: number } — fills regardless of mode/blocklist,
+ * since it's an explicit user action. UNDO restores the last fill.
+ */
+export const CAREER_AUTOFILL_MESSAGES = {
+  FILL_NOW: "careerAutofill:fillNow",
+  UNDO: "careerAutofill:undo",
+} as const;
+
+export interface CareerAutofillFillResponse {
+  filled: number;
+}
 
 export const DEFAULT_CAREER_PROFILE: CareerProfile = {
   firstName: "Afik",
@@ -33,22 +47,6 @@ export async function getCareerProfile(): Promise<CareerProfile> {
 export async function saveCareerProfile(profile: CareerProfile): Promise<void> {
   return new Promise((resolve) => {
     chrome.storage.sync.set({ [CAREER_PROFILE_KEY]: profile }, () => {
-      resolve();
-    });
-  });
-}
-
-export async function getCareerAutofillEnabled(): Promise<boolean> {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get(CAREER_AUTOFILL_ENABLED_KEY, (result) => {
-      resolve(result[CAREER_AUTOFILL_ENABLED_KEY] !== false);
-    });
-  });
-}
-
-export async function setCareerAutofillEnabled(enabled: boolean): Promise<void> {
-  return new Promise((resolve) => {
-    chrome.storage.sync.set({ [CAREER_AUTOFILL_ENABLED_KEY]: enabled }, () => {
       resolve();
     });
   });

@@ -127,6 +127,24 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 /**
+ * Keyboard command: ask the focused tab to open the macro suggestion overlay.
+ * Sent to all frames; the content script in the focused frame handles it.
+ */
+const OPEN_SUGGESTIONS_MESSAGE = "macro-manager:open-suggestions";
+
+browser.commands.onCommand.addListener(async (command, tab) => {
+  if (command !== "open-macro-suggestions") return;
+  try {
+    const tabId =
+      tab?.id ?? (await browser.tabs.query({ active: true, currentWindow: true }))[0]?.id;
+    if (tabId === undefined) return;
+    await browser.tabs.sendMessage(tabId, { type: OPEN_SUGGESTIONS_MESSAGE });
+  } catch {
+    // No content script in this tab (e.g. chrome:// pages or the Web Store)
+  }
+});
+
+/**
  * Initialize context menu on install
  */
 browser.runtime.onInstalled.addListener(() => {
