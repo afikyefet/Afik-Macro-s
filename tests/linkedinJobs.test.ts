@@ -378,3 +378,44 @@ describe("highlightCss", () => {
     expect(selectors).toContain(`[${JOB_STATE_ATTR}="viewed"]`);
   });
 });
+
+describe("new search layout (componentkey cards)", () => {
+  /** Outer and inner elements share the key; footer states are bare lines. Modeled on the live /jobs/search-results/ page. */
+  const newCard = (id: string, footer: string[] = [], title = "Frontend Engineer") =>
+    `<div role="button" tabindex="0" componentkey="job-card-component-ref-${id}">
+      <div componentkey="job-card-component-ref-${id}">
+        <p>${title}</p><p>Globex</p><p>Tel Aviv (Hybrid)</p>
+        ${footer.map((line) => `<p>${line}</p>`).join("<p>·</p>")}
+        <button aria-label="Dismiss">x</button>
+      </div>
+    </div>`;
+  const host = (id: string) => document.querySelector(`[componentkey="job-card-component-ref-${id}"]`)!;
+
+  it("reads Viewed / Applied from the card's text lines, not from titles", () => {
+    document.body.innerHTML = newCard("1", ["Viewed", "Easy Apply"]) + newCard("2", ["Applied"]) + newCard("3", [], "Applied Scientist");
+    expect(readBadge(host("1"))).toBe("viewed");
+    expect(readBadge(host("2"))).toBe("applied");
+    expect(readBadge(host("3"))).toBeNull();
+  });
+
+  it("paints and records new-layout cards like classic ones", () => {
+    const { paints, updates } = plan(newCard("11", ["Viewed"]) + newCard("12"), "https://www.linkedin.com/jobs/search-results/?keywords=x");
+    expect(paints.map(([el, state]) => [el.getAttribute("componentkey"), state])).toEqual([
+      ["job-card-component-ref-11", "viewed"],
+      ["job-card-component-ref-12", null],
+    ]);
+    expect(updates).toEqual({ 11: "viewed" });
+  });
+
+  it("resolves a click on a new-layout card, but not on its controls or the Snapkey badge", () => {
+    document.body.innerHTML = newCard("7");
+    expect(clickedJobId(host("7").querySelector("p"))).toBe("7");
+    expect(clickedJobId(host("7"))).toBe("7");
+    expect(clickedJobId(host("7").querySelector("button"))).toBeNull();
+
+    const badge = document.createElement("span");
+    badge.setAttribute("data-lf-badge", "");
+    host("7").appendChild(badge);
+    expect(clickedJobId(badge)).toBeNull();
+  });
+});

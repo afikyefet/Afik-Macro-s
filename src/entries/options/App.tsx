@@ -6,6 +6,7 @@ import { AutofillSettings, JobHighlightSettings, SuggestionsSettings, useSetting
 import { OPTIONS_SECTIONS, OPTIONS_SECTION_KEY, type OptionsSection } from "~/components/openOptions";
 import { DocumentsSection, ProfileSection, useSavedFlash } from "./ProfileSections";
 import { MacrosSection } from "./MacrosSection";
+import { LinkedInSection } from "./LinkedInSection";
 import "./App.css";
 
 const NAV: Record<OptionsSection, { label: string; title: string; description: string; icon: React.ReactNode }> = {
@@ -51,7 +52,7 @@ const NAV: Record<OptionsSection, { label: string; title: string; description: s
   linkedin: {
     label: "LinkedIn",
     title: "LinkedIn jobs",
-    description: "Color-code the job listings you've already viewed or applied to.",
+    description: "Color-code, filter and score LinkedIn job listings.",
     icon: (
       <>
         <rect x="1.75" y="4.75" width="12.5" height="8.5" rx="1.75" />
@@ -230,9 +231,12 @@ function App() {
             </div>
           )}
           {section === "linkedin" && (
-            <div className="panel sk-card">
-              <JobHighlightSettings {...settingsApi} />
-            </div>
+            <>
+              <div className="panel sk-card">
+                <JobHighlightSettings {...settingsApi} />
+              </div>
+              <LinkedInSection onError={(msg) => showToast(msg, "negative")} onSaved={markSaved} />
+            </>
           )}
           {section === "macros" && <MacrosSection showToast={showToast} />}
           {section === "about" && <AboutSection />}

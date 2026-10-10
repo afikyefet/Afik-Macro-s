@@ -41,48 +41,28 @@ export function jobIdFromHref(href: string | null | undefined): string | null {
   return href?.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d+)(?=[/?#]|$)/)?.[1] ?? null;
 }
 
-/** Job id of a /jobs/view/ link or a search link that selects a job (?currentJobId=). */
-function linkJobId(href: string | null): string | null {
-  return jobIdFromHref(href) ?? href?.match(/[?&]currentJobId=(\d+)/)?.[1] ?? null;
-}
-
+/** Job id of a card host: classic data attributes, or the new layout's componentkey suffix. */
 export function cardJobId(card: Element): string | null {
+  const key = card.getAttribute("componentkey");
+  if (key?.startsWith(S.newLayoutCardPrefix)) return key.slice(S.newLayoutCardPrefix.length) || null;
   return card.getAttribute("data-occludable-job-id") ?? card.getAttribute("data-job-id");
 }
 
-/** Every job card on the page with its job id, keyed by host element (the <li> when there is one). */
-export function findCards(root: ParentNode, page: JobsPage | null): Map<Element, string> {
+/** Every job card on the page with its job id, keyed by host element (the <li>, or the new layout's outer card). */
+export function findCards(root: ParentNode): Map<Element, string> {
   const hosts = new Map<Element, string>();
   for (const match of Array.from(root.querySelectorAll(S.card))) {
     const host = match.closest(S.listItem) ?? match;
     const id = cardJobId(host) ?? cardJobId(match);
     if (id && !hosts.has(host)) hosts.set(host, id);
   }
-  if (page === "searchResults") findNewLayoutCards(root, hosts);
-  return hosts;
-}
-
-/**
- * New layout: a card is the outermost componentkey element around a job link that holds no other job.
- * shortcut: inferred without a saved page of this layout; check it against a snapshot once one is in tests/fixtures/linkedin/.
- */
-function findNewLayoutCards(root: ParentNode, hosts: Map<Element, string>): void {
-  const holdsOtherJob = (el: Element, id: string) =>
-    Array.from(el.querySelectorAll(S.anyJobLink)).some((a) => {
-      const other = linkJobId(a.getAttribute("href"));
-      return other !== null && other !== id;
-    });
-
-  for (const link of Array.from(root.querySelectorAll(S.anyJobLink))) {
-    const id = linkJobId(link.getAttribute("href"));
-    if (!id) continue;
-    let card: Element | null = null;
-    for (let el = link.parentElement; el && !holdsOtherJob(el, id); el = el.parentElement) {
-      if (el.matches(S.newLayoutCard)) card = el;
-    }
-    // The detail pane links its own title too; its heading tells it apart from a card.
-    if (card && !hosts.has(card) && !card.querySelector("h1")) hosts.set(card, id);
+  for (const match of Array.from(root.querySelectorAll(S.newLayoutCard))) {
+    // LinkedIn nests a second element with the same key inside each card; the outer one is the card.
+    if (match.parentElement?.closest(S.newLayoutCard)) continue;
+    const id = cardJobId(match);
+    if (id) hosts.set(match, id);
   }
+  return hosts;
 }
 
 /** Visible text of an element, one entry per text node, in reading order (consecutive repeats dropped). */
@@ -114,7 +94,7 @@ function pick(card: Element, selectors: readonly string[]): string | null {
 
 const WORKPLACE = /\((on-?site|hybrid|remote)\)/i;
 const POSTED = /^(reposted\s+)?(just now|\d+\s+(minute|hour|day|week|month|year)s?\s+ago)$/i;
-const INSIGHT = /actively (reviewing|recruiting)|early applicant|\bapplicants?\b|work here|\balumn/i;
+const INSIGHT = /actively (reviewing|recruiting)|early applicant|\bapplicants?\b|work here|\balum/i;
 const SALARY = /[$€£₪]\s?\d|\d\s?k\s?\/\s?(yr|hr|mo)/i;
 
 /**
@@ -124,9 +104,8 @@ const SALARY = /[$€£₪]\s?\d|\d\s?k\s?\/\s?(yr|hr|mo)/i;
 export function parseCard(host: Element, jobId: string): JobCard | null {
   const lines = textLines(host);
   if (lines.length === 0) return null;
-  const link = host.querySelector(S.anyJobLink);
-  const title = pick(host, S.title) || (link && textLines(link)[0]) || "";
-  // Without class hooks (new layout, or after a redesign) company and location are the lines after the title.
+  // Without class hooks (new layout, or after a redesign) the title is the first line, company and location follow it.
+  const title = pick(host, S.title) || lines[0];
   const at = title ? lines.indexOf(title) : -1;
   const rest = at >= 0 ? lines.slice(at + 1) : [];
   const has = (re: RegExp) => lines.some((line) => re.test(line));

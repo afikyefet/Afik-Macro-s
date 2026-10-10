@@ -82,9 +82,17 @@ The spec suggests ~30 files under `src/features/linkedin-filter/`. The repo keep
 - **New dependencies:** none.
 - **npm script:** optionally add `"typecheck": "tsc --noEmit"` for the definition of done.
 
+## Live check of LinkedIn's markup (2026-10-11, Afik's logged-in browser, read-only)
+
+- **Classic search is being retired.** `/jobs/search/` shows the banner "We're gradually retiring classic job search starting in September". The new layout is the primary target; classic stays supported while it exists.
+- **New layout cards** are `div[role=button][tabindex=0][componentkey="job-card-component-ref-<jobId>"]`, with a second element carrying the same key nested inside. There are no job links in the cards. The text lines, in order, are: title (inside `span[aria-hidden]`), company, location (with "(Hybrid)" / "(On-site)" / "(Remote)"), an insight ("Actively reviewing applicants", "2 connections work here", "2 school alumni work here"), then footer `<p>` lines: "Viewed" / "Applied" / "Saved", "Be an early applicant", "Easy Apply", separated by "·". The posted time appears twice: "Posted 2 days ago" for screen readers and "2 days ago" shown on screen. All 25 cards on a page were rendered; no occlusion was seen.
+- **New layout detail pane** has no `h1`. Its sections carry keys: `JobMatchRef_<id>`, `JobDetails_AboutTheJob_<id>`, `JobDetails_AboutTheCompany_<id>`. The description loads a few seconds after the rest of the pane into `[componentkey^="JobDetails_AboutTheJob_"] [data-testid="expandable-text-box"]`, one `<p>` per paragraph. It is followed by "Requirements added by the job poster" and "• …" lines (e.g. "• 4+ years of work experience with Amazon Web Services (AWS)"). The top of the pane has the company and the title as `<a>`, then the location, "Reposted 21 minutes ago", "28 applicants", and "On-site" / "Full-time" / "Easy Apply" chips.
+- **Classic layout:** the selectors in `selectors.ts` all matched (title strong, subtitle, metadata wrapper, footer state). The description is `#job-details` (`.jobs-box__html-content`, inside `article.jobs-description__container`) and also loads lazily. On this page, 7 of 25 `<li>`s were rendered and the rest occluded.
+- Fixture: `tests/fixtures/linkedin/search-results.html` (sanitized; the description text is synthetic).
+
 ## Risks
 
-- **Fixtures need a logged-in session.** The new `/jobs/search-results/` layout has no fixture and isn't handled by the current selectors. Classic-layout tests use hand-written HTML. Real snapshots have to be saved from Afik's browser (for example "Save page as" into `tests/fixtures/linkedin/`, then sanitize).
+- **Classic fixtures are hand-written** from the live structure. The new-layout fixture is a sanitized capture.
 - **Hide mode vs. LinkedIn occlusion.** `display: none` on an occludable `<li>` stops LinkedIn from rendering it. That's fine once we know its verdict, but it is one reason to keep dim as the default.
 - **Sync quota.** The tracker and cache would exceed `storage.sync` limits (8 KB per item, 100 KB total), so the `lf:*` keys stay local. Only the existing `settings` object syncs.
 

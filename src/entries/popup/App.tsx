@@ -5,6 +5,8 @@ import { deleteMacro, getAllMacros, getAllTags, incrementMacroUsage } from "~/ut
 import { processMacroVariables } from "~/utils/variables";
 import { isSiteBlocked } from "~/utils/settings";
 import { isLinkedInHost } from "~/utils/jobHistory";
+import { LinkedInPresets } from "./LinkedInPresets";
+import { getLfSettings, onLfSettingsChanged, updateLfSettings } from "~/utils/linkedinFilter";
 import { CAREER_AUTOFILL_MESSAGES, type CareerAutofillFillResponse } from "~/utils/careerProfile";
 import { Brand, ConfirmDialog, Kbd, Switch, useToast } from "~/components/controls";
 import { MacroEditor } from "~/components/MacroEditor";
@@ -36,6 +38,22 @@ function App() {
   const { showToast, toastNode } = useToast();
   const { settings, patch, setSiteBlocked } = useSettings((msg) => showToast(msg, "negative"));
   const modalOpen = editing !== undefined || deleteTarget !== null;
+  // null until loaded
+  const [filterEnabled, setFilterEnabled] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    getLfSettings().then((s) => setFilterEnabled(s.enabled));
+    return onLfSettingsChanged((s) => setFilterEnabled(s.enabled));
+  }, []);
+
+  const setFilter = (enabled: boolean) => {
+    setFilterEnabled(enabled);
+    updateLfSettings({ enabled }).catch((error) => {
+      console.error("Error saving job filter settings:", error);
+      showToast("Failed to save settings", "negative");
+      setFilterEnabled(!enabled);
+    });
+  };
 
   const loadMacros = useCallback(async () => {
     const [m, t] = await Promise.all([getAllMacros(), getAllTags()]);
@@ -305,6 +323,28 @@ function App() {
                 />
               </div>
             )}
+            {isLinkedInHost(currentHost) && (
+              <div className="site-toggle wide">
+                <span className="job-legend">
+                  Filter jobs
+                  <button
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm job-colors-btn"
+                    onClick={() => openOptions("linkedin")}
+                    title="Edit job filter rules"
+                  >
+                    Rules
+                  </button>
+                </span>
+                <Switch
+                  label="Filter LinkedIn jobs: dim or hide jobs that don't fit"
+                  checked={!!filterEnabled}
+                  disabled={filterEnabled === null}
+                  onChange={setFilter}
+                />
+              </div>
+            )}
+            {isLinkedInHost(currentHost) && <LinkedInPresets />}
           </div>
         )}
         <div className="site-actions">

@@ -9,14 +9,21 @@
  *
  * The page is only touched through one data attribute and one <style>. No nodes are moved, so this
  * coexists with LinkedIn's own scripts and with other job-board extensions that edit the cards.
+ *
+ * The same scan feeds the job filter (./linkedin/*): parsed cards → rules → dim / hide / badges.
+ * Either feature keeps the observer running; each one can be switched off on its own.
  */
 
 import type { ExtensionSettings } from "../utils/settings";
 import { DEFAULT_SETTINGS, getSettings, onSettingsChanged } from "../utils/settings";
 import type { JobHistory, JobState } from "../utils/jobHistory";
 import { SELECTORS as S } from "./linkedin/selectors";
-import type { JobCard } from "./linkedin/parse";
-import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref } from "./linkedin/parse";
+import type { HealthField, JobCard } from "./linkedin/parse";
+import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref, textLines } from "./linkedin/parse";
+import { dedupeKey, evaluate } from "./linkedin/rules";
+import { clearFilter, LF_BADGE_ATTR, renderFilter } from "./linkedin/filterUi";
+import type { LfSettings, Profile, Verdict } from "../utils/linkedinFilter";
+import { getLfSettings, getProfile, onLfSettingsChanged, onProfileChanged, updateLfSettings } from "../utils/linkedinFilter";
 import {
   getJobHistory,
   isLinkedInHost,
@@ -46,22 +53,37 @@ let lastScanAt = 0;
 /** Parsed cards by job id, kept for the session: LinkedIn recycles card nodes, job ids stay. */
 const parsedCards = new Map<string, JobCard>();
 const warnedHealth = new Set<string>();
+let lf: LfSettings | null = null;
+let profile: Profile | null = null;
+/** Card hosts and health from the last scan, so a settings change re-runs the rules without touching the DOM. */
+let lastCards = new Map<Element, string>();
+let lastDegraded: HealthField[] = [];
+/** Normalized company + title → first job id seen this session. */
+const dedupeFirst = new Map<string, string>();
 
-/** LinkedIn's own badge. English UI only; other languages rely on Snapkey's history. */
+/**
+ * LinkedIn's own badge: the classic footer class, or a bare "Viewed" / "Applied" line on new-layout cards.
+ * English UI only; other languages rely on Snapkey's history.
+ */
 function readBadge(card: Element): JobState | null {
-  const text = card.querySelector(S.badge)?.textContent ?? "";
+  const text = card.matches(S.newLayoutCard)
+    ? textLines(card)
+        .filter((line) => /^(viewed|applied)$/i.test(line))
+        .join(" ")
+    : (card.querySelector(S.badge)?.textContent ?? "");
   if (/\bapplied\b/i.test(text)) return "applied";
   if (/\bviewed\b/i.test(text)) return "viewed";
   return null;
 }
 
-/** Job id of the card a click landed on, unless it hit a control inside the card (hide, save, dismiss…). */
+/** Job id of the card a click landed on, unless it hit a control inside the card (hide, save, dismiss…) or our badge. */
 function clickedJobId(target: EventTarget | null): string | null {
-  if (!(target instanceof Element)) return null;
-  const card = target.closest(S.card);
+  if (!(target instanceof Element) || target.closest(`[${LF_BADGE_ATTR}]`)) return null;
+  const card = target.closest(S.card) ?? target.closest(S.newLayoutCard);
   if (!card) return null;
+  // New-layout cards are themselves role=button, so they don't count as a control inside the card.
   const control = target.closest("button, [role='button']");
-  if (control && control !== card && card.contains(control)) return null;
+  if (control && control !== card && !control.matches(S.newLayoutCard) && card.contains(control)) return null;
   return cardJobId(card);
 }
 
@@ -125,7 +147,7 @@ function planScan(root: ParentNode, url: URL, known: JobHistory): ScanPlan {
     if (applied) note(applied, "applied");
   }
 
-  const cards = findCards(root, detectPage(url));
+  const cards = findCards(root);
   for (const [host, id] of cards) {
     const badge = readBadge(host);
     if (badge) note(id, badge);
@@ -163,7 +185,9 @@ ${any}::before {
 }`;
 }
 
-const isActive = () => !!settings?.jobHighlightEnabled;
+const highlightOn = () => !!settings?.jobHighlightEnabled;
+const filterOn = () => !!lf?.enabled;
+const isActive = () => highlightOn() || filterOn();
 
 function record(updates: Record<string, JobState>): void {
   if (Object.keys(updates).length === 0) return;
@@ -175,7 +199,7 @@ function record(updates: Record<string, JobState>): void {
 
 function syncStyle(): void {
   let style = document.getElementById(STYLE_ID);
-  if (!isActive() || !settings) {
+  if (!highlightOn() || !settings) {
     style?.remove();
     return;
   }
@@ -190,10 +214,13 @@ function syncStyle(): void {
 
 /** Parses the cards on job-search pages for the job filter, and warns once per page and field if LinkedIn's markup broke. */
 function readCards(cards: Map<Element, string>, url: URL): void {
+  lastCards = cards;
+  lastDegraded = [];
   if (!detectPage(url)) return;
   const { cards: parsed, fresh } = collectCards(cards, parsedCards);
   if (fresh.length > 0 && import.meta.env.MODE === "development") console.table(fresh);
-  for (const field of degradedFields(parsed)) {
+  lastDegraded = degradedFields(parsed);
+  for (const field of lastDegraded) {
     const key = `${url.pathname} ${field}`;
     if (warnedHealth.has(key)) continue;
     warnedHealth.add(key);
@@ -201,17 +228,48 @@ function readCards(cards: Map<Element, string>, url: URL): void {
   }
 }
 
+function isDuplicate(card: JobCard): boolean {
+  const key = dedupeKey(card);
+  const first = dedupeFirst.get(key);
+  if (first === undefined) dedupeFirst.set(key, card.jobId);
+  return first !== undefined && first !== card.jobId;
+}
+
+function patchLf(patch: Partial<LfSettings>): void {
+  if (lf) lf = { ...lf, ...patch };
+  runFilter();
+  updateLfSettings(patch).catch((error) => console.error("Snapkey: failed to save job filter settings:", error));
+}
+
+/** Rules over the last scan's parsed cards → page. Only filter pages are touched; anywhere else the filter is cleared. */
+function runFilter(): void {
+  if (!filterOn() || !lf || !profile || !detectPage(new URL(location.href))) {
+    clearFilter();
+    return;
+  }
+  const ctx = { settings: lf, profile, now: Date.now() };
+  const verdicts: [Element, Verdict][] = [];
+  for (const [host, id] of lastCards) {
+    const card = parsedCards.get(id);
+    if (!card || !host.isConnected) continue;
+    verdicts.push([host, evaluate({ card, historyState: history[id]?.state }, { ...ctx, isDuplicate: isDuplicate(card) })]);
+  }
+  renderFilter({ settings: lf, verdicts, degraded: lastDegraded, onPatch: patchLf });
+}
+
 function scan(): void {
   lastScanAt = Date.now();
   syncStyle();
   const url = new URL(location.href);
   const { paints, updates, cards } = planScan(document, url, history);
-  for (const [host, state] of paints) {
+  for (const [host, planned] of paints) {
+    const state = highlightOn() ? planned : null;
     if (!state) host.removeAttribute(JOB_STATE_ATTR);
     else if (host.getAttribute(JOB_STATE_ATTR) !== state) host.setAttribute(JOB_STATE_ATTR, state);
   }
   record(updates);
   readCards(cards, url);
+  runFilter();
 }
 
 /** Throttled: at most one scan per SCAN_THROTTLE_MS, with a short debounce to batch DOM bursts. */
@@ -234,6 +292,8 @@ function onClick(event: MouseEvent): void {
 
 function applyState(): void {
   syncStyle();
+  if (!highlightOn()) document.querySelectorAll(`[${JOB_STATE_ATTR}]`).forEach((el) => el.removeAttribute(JOB_STATE_ATTR));
+  runFilter();
   if (isActive()) {
     if (!observer) {
       // LinkedIn is a single-page app: route changes, card rendering and badge updates all show up as mutations.
@@ -246,13 +306,12 @@ function applyState(): void {
     observer = null;
     window.clearTimeout(scanTimer);
     scanTimer = undefined;
-    document.querySelectorAll(`[${JOB_STATE_ATTR}]`).forEach((el) => el.removeAttribute(JOB_STATE_ATTR));
   }
 }
 
 export async function initializeLinkedInJobs(): Promise<void> {
   if (window.top !== window || !isLinkedInHost(location.hostname)) return;
-  [settings, history] = await Promise.all([getSettings(), getJobHistory()]);
+  [settings, history, lf, profile] = await Promise.all([getSettings(), getJobHistory(), getLfSettings(), getProfile()]);
 
   document.addEventListener("click", onClick, true);
   onSettingsChanged((next) => {
@@ -262,6 +321,14 @@ export async function initializeLinkedInJobs(): Promise<void> {
   onJobHistoryChanged((next) => {
     history = next;
     scheduleScan();
+  });
+  onLfSettingsChanged((next) => {
+    lf = next;
+    applyState();
+  });
+  onProfileChanged((next) => {
+    profile = next;
+    runFilter();
   });
 
   if (document.readyState === "loading") {

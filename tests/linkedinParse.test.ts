@@ -1,3 +1,5 @@
+import { readFileSync } from "fs";
+import path from "path";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   collectCards,
@@ -9,8 +11,7 @@ import {
   type JobCard,
 } from "../src/content/linkedin/parse";
 
-// Inline fixtures modeled on LinkedIn's live job-search markup. The new-layout fixture is a guess
-// (hashed classes, componentkey) until a saved page lands in tests/fixtures/linkedin/.
+// Classic layout: inline fixtures modeled on LinkedIn's live markup. New layout: a sanitized capture of the live page.
 
 interface CardOptions {
   title?: string;
@@ -55,21 +56,7 @@ function classicCard(id: string, o: CardOptions = {}): string {
 const occluded = (id: string) => `<li class="occludable-update" data-occludable-job-id="${id}"></li>`;
 const list = (...items: string[]) => `<div class="scaffold-layout__list"><ul>${items.join("")}</ul></div>`;
 
-/** New layout: hashed classes, componentkey on every component, cards link by currentJobId or /jobs/view/. */
-function newCard(id: string, href = `/jobs/view/${id}/`, title = "Frontend Engineer"): string {
-  return `<div componentkey="card-${id}a" class="_a1b2">
-    <div class="_c3d4"><a class="_e5f6" href="${href}"><span>${title}</span></a></div>
-    <div componentkey="lockup-${id}"><p class="_g7h8">Globex</p><p class="_g7h8">Tel Aviv (Remote)</p></div>
-    <p class="_i9j0">Promoted</p>
-  </div>`;
-}
-
-function newLayout(cards: string[], detailId?: string): string {
-  const detail = detailId
-    ? `<div componentkey="detail"><h1><a href="/jobs/view/${detailId}/">Frontend Engineer</a></h1><p>About the job…</p></div>`
-    : "";
-  return `<main componentkey="root"><div componentkey="results">${cards.join("")}</div>${detail}</main>`;
-}
+const NEW_LAYOUT = readFileSync(path.join(__dirname, "fixtures", "linkedin", "search-results.html"), "utf-8");
 
 const url = (path: string) => new URL(`https://www.linkedin.com${path}`);
 const SEARCH = url("/jobs/search/?keywords=react");
@@ -159,6 +146,10 @@ describe("parseCard: classic layout", () => {
     });
   });
 
+  it("reads the classic alumni insight", () => {
+    expect(card("1", { insight: "1 school alum works here" })?.insight).toBe("1 school alum works here");
+  });
+
   it("detects reposts, whole or split across elements", () => {
     expect(card("1", { footer: ["<time>Reposted 2 days ago</time>"] })).toMatchObject({
       reposted: true,
@@ -202,41 +193,47 @@ describe("parseCard: classic layout", () => {
 describe("findCards", () => {
   it("finds one host per classic card, preferring the <li>, including occluded ones", () => {
     document.body.innerHTML = list(classicCard("1"), classicCard("2"), occluded("3"));
-    const cards = findCards(document, "search");
+    const cards = findCards(document);
     expect([...cards.values()]).toEqual(["1", "2", "3"]);
     expect([...cards.keys()].every((host) => host.tagName === "LI")).toBe(true);
   });
 
   it("finds bare cards outside a list (similar jobs on a job page)", () => {
     document.body.innerHTML = `<section><div class="job-card-container" data-job-id="7">x</div></section>`;
-    expect([...findCards(document, "view").values()]).toEqual(["7"]);
+    expect([...findCards(document).values()]).toEqual(["7"]);
   });
 
-  it("finds new-layout cards by componentkey around a job link, and skips the detail pane", () => {
-    document.body.innerHTML = newLayout(
-      [newCard("11"), newCard("12"), newCard("13", "/jobs/search-results/?currentJobId=13&keywords=react")],
-      "11"
-    );
-    const cards = findCards(document, "searchResults");
-    expect([...cards.values()]).toEqual(["11", "12", "13"]);
-    expect([...cards.keys()].map((host) => host.getAttribute("componentkey"))).toEqual(["card-11a", "card-12a", "card-13a"]);
+  it("finds new-layout cards by componentkey, one per job, on the outer element", () => {
+    document.body.innerHTML = NEW_LAYOUT;
+    const cards = findCards(document);
+    expect([...cards.values()]).toEqual(["4473487960", "4436033772", "4471111111", "4472222222", "4473333333", "4474444444"]);
+    expect([...cards.keys()].every((host) => host.getAttribute("role") === "button")).toBe(true);
   });
 
-  it("only looks for new-layout cards on the new search page", () => {
-    document.body.innerHTML = newLayout([newCard("11"), newCard("12")]);
-    expect(findCards(document, "search").size).toBe(0);
+  it("does not take the new layout's detail pane for a card", () => {
+    document.body.innerHTML = NEW_LAYOUT;
+    const hosts = [...findCards(document).keys()];
+    expect(hosts.some((host) => host.querySelector('[componentkey^="JobDetails_"]'))).toBe(false);
   });
 
-  it("parses new-layout cards from text order", () => {
-    document.body.innerHTML = newLayout([newCard("11"), newCard("12")]);
-    const [[host, id]] = findCards(document, "searchResults");
-    expect(parseCard(host, id)).toMatchObject({
-      title: "Frontend Engineer",
-      company: "Globex",
-      location: "Tel Aviv (Remote)",
-      workplace: "remote",
-      promoted: true,
-    });
+  it("parses new-layout cards from text order, with footer flags", () => {
+    document.body.innerHTML = NEW_LAYOUT;
+    const parsed = collectCards(findCards(document), new Map()).cards;
+    expect(parsed.map(({ jobId, title, company, location, workplace }) => ({ jobId, title, company, location, workplace }))).toEqual([
+      { jobId: "4473487960", title: "Senior Full Stack Engineer", company: "GreenVibe Technologies LTD", location: "Ramat Gan (On-site)", workplace: "onsite" },
+      { jobId: "4436033772", title: "Full Stack Engineer", company: "Astelia", location: "Tel Aviv-Yafo (On-site)", workplace: "onsite" },
+      { jobId: "4471111111", title: "Full Stack Engineer", company: "Linx Security", location: "Tel Aviv-Yafo (Hybrid)", workplace: "hybrid" },
+      { jobId: "4472222222", title: "Full Stack Engineer", company: "Gotfriends", location: "Tel Aviv District, Israel (Hybrid)", workplace: "hybrid" },
+      { jobId: "4473333333", title: "Full Stack Developer", company: "SOURCIX", location: "Tel Aviv-Yafo", workplace: undefined },
+      { jobId: "4474444444", title: "AI Fullstack Developer", company: "Travel Booster by Galor", location: "Tel Aviv-Yafo (On-site)", workplace: "onsite" },
+    ]);
+    expect(parsed[0]).toMatchObject({ viewed: true, applied: false, easyApply: true, insight: "Actively reviewing applicants" });
+    expect(parsed[1]).toMatchObject({ viewed: false, applied: true, easyApply: true });
+    expect(parsed[2]).toMatchObject({ viewed: false, applied: false, insight: "2 connections work here" });
+    expect(parsed[3]).toMatchObject({ postedText: "2 days ago", reposted: false });
+    expect(parsed[4]).toMatchObject({ viewed: true, easyApply: false });
+    expect(parsed[5]).toMatchObject({ postedText: "5 months ago", insight: "2 school alumni work here" });
+    expect(degradedFields(parsed)).toEqual([]);
   });
 });
 
@@ -245,11 +242,11 @@ describe("collectCards", () => {
     document.body.innerHTML = list(classicCard("1"), classicCard("2"), occluded("3"));
     const cache = new Map<string, JobCard>();
 
-    const first = collectCards(findCards(document, "search"), cache);
+    const first = collectCards(findCards(document), cache);
     expect(first.fresh.map((c) => c.jobId)).toEqual(["1", "2"]);
     expect(first.cards).toHaveLength(2);
 
-    const second = collectCards(findCards(document, "search"), cache);
+    const second = collectCards(findCards(document), cache);
     expect(second.fresh).toEqual([]);
     expect(second.cards.map((c) => c.jobId)).toEqual(["1", "2"]);
   });
@@ -257,15 +254,15 @@ describe("collectCards", () => {
   it("re-reads a recycled node by its job id from the cache", () => {
     const cache = new Map<string, JobCard>();
     document.body.innerHTML = list(classicCard("1", { title: "Frontend Developer" }));
-    collectCards(findCards(document, "search"), cache);
+    collectCards(findCards(document), cache);
     document.body.innerHTML = list(classicCard("1", { title: "Changed" }));
-    expect(collectCards(findCards(document, "search"), cache).cards[0].title).toBe("Frontend Developer");
+    expect(collectCards(findCards(document), cache).cards[0].title).toBe("Frontend Developer");
   });
 
   it("does not cache a card that is missing its title or company, so it is read again", () => {
     const cache = new Map<string, JobCard>();
     document.body.innerHTML = list(classicCard("1", { company: "" }));
-    expect(collectCards(findCards(document, "search"), cache).fresh).toEqual([]);
+    expect(collectCards(findCards(document), cache).fresh).toEqual([]);
     expect(cache.size).toBe(0);
   });
 });
