@@ -2,6 +2,7 @@ import browser from "webextension-polyfill";
 import { STORAGE_KEY } from "../../types/macro";
 import { getAllMacros, incrementMacroUsage } from "../../utils/storage";
 import { processMacroVariables } from "../../utils/variables";
+import { handleScoreJob, isScoreJobRequest } from "./llm";
 
 const CONTEXT_MENU_PARENT_ID = "macro-manager-parent";
 
@@ -142,6 +143,15 @@ browser.commands.onCommand.addListener(async (command, tab) => {
   } catch {
     // No content script in this tab (e.g. chrome:// pages or the Web Store)
   }
+});
+
+/**
+ * LinkedIn filter: score a job with the LLM. Only this extension's own content scripts may ask;
+ * the answer never contains the API key.
+ */
+browser.runtime.onMessage.addListener((message: unknown, sender) => {
+  if (sender.id !== browser.runtime.id || !isScoreJobRequest(message)) return;
+  return handleScoreJob(message);
 });
 
 /**
