@@ -2,6 +2,8 @@ import "../../enableDevHmr";
 import { initializeAutocomplete } from "../../../content/macroAutocomplete";
 import { initializeCareerAutofill } from "../../../content/careerAutofill";
 import { initializeLinkedInJobs } from "../../../content/linkedinJobs";
+import { startParamProbe } from "../../../content/linkedin/paramProbe";
+import { isLinkedInHost } from "../../../utils/jobHistory";
 
 // Initialize macro autocomplete system
 try {
@@ -19,3 +21,8 @@ initializeCareerAutofill().catch((error) => {
 initializeLinkedInJobs().catch((error) => {
   console.error('Failed to initialize LinkedIn job highlighting:', error);
 });
+
+// Dev builds only: log how LinkedIn's filter UI changes search params, to verify src/utils/linkedinUrl.ts
+if (import.meta.env.MODE === "development" && window.top === window && isLinkedInHost(location.hostname)) {
+  startParamProbe();
+}
