@@ -14,6 +14,9 @@
 import type { ExtensionSettings } from "../utils/settings";
 import { DEFAULT_SETTINGS, getSettings, onSettingsChanged } from "../utils/settings";
 import type { JobHistory, JobState } from "../utils/jobHistory";
+import { SELECTORS as S } from "./linkedin/selectors";
+import type { JobCard } from "./linkedin/parse";
+import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref } from "./linkedin/parse";
 import {
   getJobHistory,
   isLinkedInHost,
@@ -26,14 +29,6 @@ import {
 export const JOB_STATE_ATTR = "data-snapkey-job";
 const STYLE_ID = "snapkey-job-highlight";
 
-/** The <li> carries the job id even before LinkedIn renders the card into it; bare cards appear on other job pages. */
-const LIST_ITEM_SELECTOR = "li[data-occludable-job-id]";
-const CARD_SELECTOR = `${LIST_ITEM_SELECTOR}, .job-card-container[data-job-id]`;
-const BADGE_SELECTOR = ".job-card-container__footer-job-state";
-/** Success banner that replaces the Apply button once you've applied. */
-const APPLIED_BANNER_SELECTOR = ".jobs-s-apply .artdeco-inline-feedback--success";
-const DETAIL_PANE_SELECTOR = ".scaffold-layout__detail, .jobs-search__job-details";
-const JOB_LINK_SELECTOR = 'a[href*="/jobs/view/"]';
 /** "Application status" on /jobs/view/ pages, which have hashed class names: "Applied on company site", "Applied 3 days ago". */
 const APPLIED_STATUS_TEXT = /^applied\s+(on|via|to|\d|an?\s|yesterday|today|just)/i;
 /** Longest status line worth matching; anything longer is a whole card or section. */
@@ -48,18 +43,13 @@ let history: JobHistory = {};
 let observer: MutationObserver | null = null;
 let scanTimer: number | undefined;
 let lastScanAt = 0;
-
-export function jobIdFromHref(href: string | null | undefined): string | null {
-  return href?.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d+)(?=[/?#]|$)/)?.[1] ?? null;
-}
-
-function cardJobId(card: Element): string | null {
-  return card.getAttribute("data-occludable-job-id") ?? card.getAttribute("data-job-id");
-}
+/** Parsed cards by job id, kept for the session: LinkedIn recycles card nodes, job ids stay. */
+const parsedCards = new Map<string, JobCard>();
+const warnedHealth = new Set<string>();
 
 /** LinkedIn's own badge. English UI only; other languages rely on Snapkey's history. */
 function readBadge(card: Element): JobState | null {
-  const text = card.querySelector(BADGE_SELECTOR)?.textContent ?? "";
+  const text = card.querySelector(S.badge)?.textContent ?? "";
   if (/\bapplied\b/i.test(text)) return "applied";
   if (/\bviewed\b/i.test(text)) return "viewed";
   return null;
@@ -68,7 +58,7 @@ function readBadge(card: Element): JobState | null {
 /** Job id of the card a click landed on, unless it hit a control inside the card (hide, save, dismiss…). */
 function clickedJobId(target: EventTarget | null): string | null {
   if (!(target instanceof Element)) return null;
-  const card = target.closest(CARD_SELECTOR);
+  const card = target.closest(S.card);
   if (!card) return null;
   const control = target.closest("button, [role='button']");
   if (control && control !== card && card.contains(control)) return null;
@@ -98,14 +88,14 @@ function detectAppliedJob(root: ParentNode, url: URL): string | null {
   const viewId = jobIdFromHref(url.pathname);
   if (viewId) {
     const main = root.querySelector("main") ?? root;
-    return main.querySelector(APPLIED_BANNER_SELECTOR) || hasAppliedStatusText(main as Node) ? viewId : null;
+    return main.querySelector(S.appliedBanner) || hasAppliedStatusText(main as Node) ? viewId : null;
   }
   const paneId = url.searchParams.get("currentJobId");
   if (!paneId) return null;
-  for (const banner of Array.from(root.querySelectorAll(APPLIED_BANNER_SELECTOR))) {
+  for (const banner of Array.from(root.querySelectorAll(S.appliedBanner))) {
     // The pane can lag behind the URL while switching jobs: trust it only when its title links to the same job.
-    const pane = banner.closest(DETAIL_PANE_SELECTOR);
-    if (pane && jobIdFromHref(pane.querySelector(JOB_LINK_SELECTOR)?.getAttribute("href")) === paneId) return paneId;
+    const pane = banner.closest(S.detailPane);
+    if (pane && jobIdFromHref(pane.querySelector(S.jobLink)?.getAttribute("href")) === paneId) return paneId;
   }
   return null;
 }
@@ -115,6 +105,8 @@ export interface ScanPlan {
   paints: [Element, JobState | null][];
   /** States to add to the job history. */
   updates: Record<string, JobState>;
+  /** Card hosts with their job ids. */
+  cards: Map<Element, string>;
 }
 
 function planScan(root: ParentNode, url: URL, known: JobHistory): ScanPlan {
@@ -133,21 +125,17 @@ function planScan(root: ParentNode, url: URL, known: JobHistory): ScanPlan {
     if (applied) note(applied, "applied");
   }
 
-  const hosts = new Map<Element, string>();
-  for (const match of Array.from(root.querySelectorAll(CARD_SELECTOR))) {
-    const host = match.closest(LIST_ITEM_SELECTOR) ?? match;
-    const id = cardJobId(host) ?? cardJobId(match);
-    if (!id || hosts.has(host)) continue;
-    hosts.set(host, id);
+  const cards = findCards(root, detectPage(url));
+  for (const [host, id] of cards) {
     const badge = readBadge(host);
     if (badge) note(id, badge);
   }
 
-  const paints = Array.from(hosts, ([host, id]): [Element, JobState | null] => [
+  const paints = Array.from(cards, ([host, id]): [Element, JobState | null] => [
     host,
     strongestState(known[id]?.state, updates[id]),
   ]);
-  return { paints, updates };
+  return { paints, updates, cards };
 }
 
 const safeColor = (value: string, fallback: string) => (HEX_COLOR.test(value) ? value : fallback);
@@ -200,15 +188,30 @@ function syncStyle(): void {
   if (style.textContent !== css) style.textContent = css;
 }
 
+/** Parses the cards on job-search pages for the job filter, and warns once per page and field if LinkedIn's markup broke. */
+function readCards(cards: Map<Element, string>, url: URL): void {
+  if (!detectPage(url)) return;
+  const { cards: parsed, fresh } = collectCards(cards, parsedCards);
+  if (fresh.length > 0 && import.meta.env.MODE === "development") console.table(fresh);
+  for (const field of degradedFields(parsed)) {
+    const key = `${url.pathname} ${field}`;
+    if (warnedHealth.has(key)) continue;
+    warnedHealth.add(key);
+    console.warn(`Snapkey: LinkedIn's job cards changed, "${field}" is missing on most of them. Update src/content/linkedin/selectors.ts.`);
+  }
+}
+
 function scan(): void {
   lastScanAt = Date.now();
   syncStyle();
-  const { paints, updates } = planScan(document, new URL(location.href), history);
+  const url = new URL(location.href);
+  const { paints, updates, cards } = planScan(document, url, history);
   for (const [host, state] of paints) {
     if (!state) host.removeAttribute(JOB_STATE_ATTR);
     else if (host.getAttribute(JOB_STATE_ATTR) !== state) host.setAttribute(JOB_STATE_ATTR, state);
   }
   record(updates);
+  readCards(cards, url);
 }
 
 /** Throttled: at most one scan per SCAN_THROTTLE_MS, with a short debounce to batch DOM bursts. */

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { __testing, JOB_STATE_ATTR, jobIdFromHref } from "../src/content/linkedinJobs";
+import { __testing, JOB_STATE_ATTR } from "../src/content/linkedinJobs";
+import { jobIdFromHref } from "../src/content/linkedin/parse";
 import type { JobHistory, JobState } from "../src/utils/jobHistory";
 import { DEFAULT_SETTINGS } from "../src/utils/settings";
 
