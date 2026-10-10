@@ -44,6 +44,12 @@ export interface ExtensionSettings {
   autocompleteBlockedSites: string[];
   /** Hostnames where autofill is disabled entirely. */
   autofillBlockedSites: string[];
+
+  /** Tint LinkedIn job cards you've viewed or applied to. */
+  jobHighlightEnabled: boolean;
+  /** Card colors as #rrggbb (what <input type="color"> produces). */
+  jobHighlightViewedColor: string;
+  jobHighlightAppliedColor: string;
 }
 
 export const SETTINGS_KEY = "settings";
@@ -58,6 +64,9 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autofillAttachFiles: true,
   autocompleteBlockedSites: [],
   autofillBlockedSites: [],
+  jobHighlightEnabled: true,
+  jobHighlightViewedColor: "#f59e0b",
+  jobHighlightAppliedColor: "#10b981",
 };
 
 /** Migrate legacy boolean keys (autocompleteEnabled / careerAutofillEnabled). */

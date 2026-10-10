@@ -476,6 +476,127 @@ textarea.sk-input {
   max-width: 360px;
 }
 
+/* LinkedIn job colors (options) */
+.sk-job-colors {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.sk-job-colors.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.sk-color-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sk-color-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sk-color-row > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.sk-color {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--sk-border-strong);
+  border-radius: var(--sk-radius-sm);
+  background: var(--sk-surface-2);
+  cursor: pointer;
+}
+
+.sk-color::-webkit-color-swatch-wrapper {
+  padding: 4px;
+}
+
+.sk-color::-webkit-color-swatch {
+  border: none;
+  border-radius: 4px;
+}
+
+.sk-color-value {
+  font-family: var(--sk-mono);
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+
+.sk-job-preview {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--sk-border);
+  border-radius: var(--sk-radius-sm);
+  background: var(--sk-surface);
+  overflow: hidden;
+}
+
+.sk-job-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px 9px 16px;
+  border-bottom: 1px solid var(--sk-border);
+}
+
+.sk-job-card:last-child {
+  border-bottom: none;
+}
+
+.sk-job-card.marked {
+  background: color-mix(in srgb, var(--sk-job-color) 14%, transparent);
+}
+
+.sk-job-card.marked::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 4px;
+  background: var(--sk-job-color);
+}
+
+.sk-job-logo {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--sk-surface-2);
+}
+
+.sk-job-title,
+.sk-job-state {
+  display: block;
+}
+
+.sk-job-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sk-job-state {
+  font-size: 12px;
+  color: var(--sk-text-muted);
+}
+
+@media (max-width: 760px) {
+  .sk-job-colors {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Modal */
 .sk-modal-overlay {
   position: fixed;

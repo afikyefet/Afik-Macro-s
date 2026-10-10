@@ -4,6 +4,7 @@ import { BRAND } from "~/brand/tokens";
 import { deleteMacro, getAllMacros, getAllTags, incrementMacroUsage } from "~/utils/storage";
 import { processMacroVariables } from "~/utils/variables";
 import { isSiteBlocked } from "~/utils/settings";
+import { isLinkedInHost } from "~/utils/jobHistory";
 import { CAREER_AUTOFILL_MESSAGES, type CareerAutofillFillResponse } from "~/utils/careerProfile";
 import { Brand, ConfirmDialog, Kbd, Switch, useToast } from "~/components/controls";
 import { MacroEditor } from "~/components/MacroEditor";
@@ -33,7 +34,7 @@ function App() {
   const listRef = useRef<HTMLDivElement>(null);
 
   const { showToast, toastNode } = useToast();
-  const { settings, setSiteBlocked } = useSettings((msg) => showToast(msg, "negative"));
+  const { settings, patch, setSiteBlocked } = useSettings((msg) => showToast(msg, "negative"));
   const modalOpen = editing !== undefined || deleteTarget !== null;
 
   const loadMacros = useCallback(async () => {
@@ -270,6 +271,40 @@ function App() {
                 onChange={(on) => setSiteBlocked("autofillBlockedSites", currentHost, !on)}
               />
             </div>
+            {isLinkedInHost(currentHost) && (
+              <div className="site-toggle wide">
+                <span className="job-legend">
+                  Color-code jobs
+                  <span
+                    className="job-dot"
+                    style={{ background: settings.jobHighlightViewedColor }}
+                    title="Viewed"
+                    role="img"
+                    aria-label="Viewed"
+                  />
+                  <span
+                    className="job-dot"
+                    style={{ background: settings.jobHighlightAppliedColor }}
+                    title="Applied"
+                    role="img"
+                    aria-label="Applied"
+                  />
+                  <button
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm job-colors-btn"
+                    onClick={() => openOptions("linkedin")}
+                    title="Change job highlight colors"
+                  >
+                    Colors
+                  </button>
+                </span>
+                <Switch
+                  label="Color-code viewed and applied LinkedIn jobs"
+                  checked={settings.jobHighlightEnabled}
+                  onChange={(jobHighlightEnabled) => patch({ jobHighlightEnabled })}
+                />
+              </div>
+            )}
           </div>
         )}
         <div className="site-actions">

@@ -122,6 +122,32 @@ body {
   font-size: 12px;
 }
 
+.site-toggle.wide {
+  grid-column: 1 / -1;
+}
+
+/* LinkedIn: "Color-code jobs" label + viewed/applied legend */
+.job-legend {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.job-dot {
+  flex-shrink: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--sk-border-strong);
+}
+
+.sk-btn-sm.job-colors-btn {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
 .site-actions {
   display: flex;
   justify-content: flex-end;

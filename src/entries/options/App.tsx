@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { BRAND } from "~/brand/tokens";
 import { SETTINGS_KEY } from "~/utils/settings";
 import { Brand, Kbd, useToast } from "~/components/controls";
-import { AutofillSettings, SuggestionsSettings, useSettings } from "~/components/settingsPanels";
+import { AutofillSettings, JobHighlightSettings, SuggestionsSettings, useSettings } from "~/components/settingsPanels";
 import { OPTIONS_SECTIONS, OPTIONS_SECTION_KEY, type OptionsSection } from "~/components/openOptions";
 import { DocumentsSection, ProfileSection, useSavedFlash } from "./ProfileSections";
 import { MacrosSection } from "./MacrosSection";
@@ -47,6 +47,17 @@ const NAV: Record<OptionsSection, { label: string; title: string; description: s
     title: "Autofill",
     description: "How and where your profile is filled into forms.",
     icon: <path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z" />,
+  },
+  linkedin: {
+    label: "LinkedIn",
+    title: "LinkedIn jobs",
+    description: "Color-code the job listings you've already viewed or applied to.",
+    icon: (
+      <>
+        <rect x="1.75" y="4.75" width="12.5" height="8.5" rx="1.75" />
+        <path d="M5.75 4.75v-1a1 1 0 0 1 1-1h2.5a1 1 0 0 1 1 1v1M1.75 8.5h12.5" />
+      </>
+    ),
   },
   macros: {
     label: "Macros",
@@ -216,6 +227,11 @@ function App() {
           {section === "autofill" && (
             <div className="panel sk-card">
               <AutofillSettings {...settingsApi} />
+            </div>
+          )}
+          {section === "linkedin" && (
+            <div className="panel sk-card">
+              <JobHighlightSettings {...settingsApi} />
             </div>
           )}
           {section === "macros" && <MacrosSection showToast={showToast} />}

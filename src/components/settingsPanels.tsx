@@ -10,7 +10,8 @@ import {
   type AutofillMode,
   type ExtensionSettings,
 } from "~/utils/settings";
-import { Segmented, Switch } from "./controls";
+import { clearJobHistory, getJobHistory, onJobHistoryChanged, type JobHistory } from "~/utils/jobHistory";
+import { ConfirmDialog, Segmented, Switch } from "./controls";
 
 export const TRIGGER_OPTIONS: readonly { value: AutocompleteTrigger; label: string; pill: string; hint: string }[] = [
   { value: "focus", label: "On focus", pill: "On focus", hint: "Shows macros as soon as you click into a field." },
@@ -251,6 +252,179 @@ export function AutofillSettings({ settings, patch, setSiteBlocked }: SettingsAp
         onAdd={(h) => setSiteBlocked("autofillBlockedSites", h, true)}
         onRemove={(h) => setSiteBlocked("autofillBlockedSites", h, false)}
       />
+    </div>
+  );
+}
+
+type JobColorKey = "jobHighlightViewedColor" | "jobHighlightAppliedColor";
+
+export const JOB_COLOR_OPTIONS: readonly { key: JobColorKey; label: string; hint: string }[] = [
+  { key: "jobHighlightViewedColor", label: "Viewed", hint: "Jobs you've opened" },
+  { key: "jobHighlightAppliedColor", label: "Applied", hint: "Jobs you've applied to" },
+];
+
+/**
+ * Color drafts so the preview follows the picker live. Saved once the pick settles:
+ * dragging a color input fires dozens of events and sync storage caps writes per minute.
+ */
+function useColorDrafts(settings: ExtensionSettings, patch: SettingsApi["patch"]) {
+  const [drafts, setDrafts] = useState<Partial<Record<JobColorKey, string>>>({});
+  const pending = useRef<Partial<Record<JobColorKey, string>>>({});
+  const timerRef = useRef<number>();
+  const patchRef = useRef(patch);
+  patchRef.current = patch;
+
+  const flush = useCallback(() => {
+    window.clearTimeout(timerRef.current);
+    const changes = pending.current;
+    pending.current = {};
+    if (Object.keys(changes).length === 0) return;
+    patchRef.current(changes);
+    setDrafts({});
+  }, []);
+
+  // Save a pick still in flight when the section closes.
+  useEffect(() => flush, [flush]);
+
+  const setColor = useCallback(
+    (key: JobColorKey, value: string) => {
+      setDrafts((d) => ({ ...d, [key]: value }));
+      pending.current[key] = value;
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(flush, 300);
+    },
+    [flush]
+  );
+
+  return { color: (key: JobColorKey) => drafts[key] ?? settings[key], setColor };
+}
+
+function JobPreview({ viewed, applied }: { viewed: string; applied: string }) {
+  const rows = [
+    { title: "Frontend Engineer", state: "Not opened", color: null },
+    { title: "Full Stack Developer", state: "Viewed", color: viewed },
+    { title: "Software Engineer", state: "Applied", color: applied },
+  ];
+  return (
+    <div className="sk-job-preview" aria-hidden="true">
+      {rows.map((row) => (
+        <div
+          key={row.state}
+          className={`sk-job-card ${row.color ? "marked" : ""}`}
+          style={row.color ? ({ "--sk-job-color": row.color } as React.CSSProperties) : undefined}
+        >
+          <span className="sk-job-logo" />
+          <span>
+            <span className="sk-job-title">{row.title}</span>
+            <span className="sk-job-state">{row.state}</span>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const countStates = (history: JobHistory) => {
+  const records = Object.values(history);
+  return { viewed: records.filter((r) => r.state === "viewed").length, applied: records.filter((r) => r.state === "applied").length };
+};
+
+export function JobHighlightSettings({ settings, patch }: SettingsApi) {
+  const off = !settings.jobHighlightEnabled;
+  const { color, setColor } = useColorDrafts(settings, patch);
+  const [counts, setCounts] = useState<{ viewed: number; applied: number } | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    getJobHistory().then((h) => setCounts(countStates(h)));
+    return onJobHistoryChanged((h) => setCounts(countStates(h)));
+  }, []);
+
+  const remembered = counts ? counts.viewed + counts.applied : 0;
+
+  return (
+    <div className="sk-settings-group">
+      <div className="sk-row">
+        <div>
+          <div className="sk-row-title">Color-code job listings</div>
+          <p className="sk-hint">Tint LinkedIn job cards you've already viewed or applied to</p>
+        </div>
+        <Switch
+          label="Color-code job listings"
+          checked={settings.jobHighlightEnabled}
+          onChange={(jobHighlightEnabled) => patch({ jobHighlightEnabled })}
+        />
+      </div>
+
+      <div className="sk-label">Colors</div>
+      <div className={`sk-job-colors ${off ? "disabled" : ""}`}>
+        <div className="sk-color-list">
+          {JOB_COLOR_OPTIONS.map((o) => {
+            const value = color(o.key);
+            return (
+              <div key={o.key} className="sk-color-row">
+                <input
+                  type="color"
+                  className="sk-color"
+                  value={value}
+                  disabled={off}
+                  onChange={(e) => setColor(o.key, e.target.value)}
+                  aria-label={`${o.label} color`}
+                />
+                <div>
+                  <div className="sk-row-title">{o.label}</div>
+                  <p className="sk-hint">{o.hint}</p>
+                </div>
+                <code className="sk-color-value">{value}</code>
+                {value !== DEFAULT_SETTINGS[o.key] && (
+                  <button
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm"
+                    disabled={off}
+                    onClick={() => setColor(o.key, DEFAULT_SETTINGS[o.key])}
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <JobPreview viewed={color("jobHighlightViewedColor")} applied={color("jobHighlightAppliedColor")} />
+      </div>
+
+      <div className="sk-label">History</div>
+      <div className="sk-row">
+        <p className="sk-hint">
+          {counts === null
+            ? "Loading…"
+            : remembered === 0
+              ? "No jobs remembered yet. Jobs you open or apply to on LinkedIn are remembered here."
+              : `Remembering ${remembered} job${remembered === 1 ? "" : "s"}: ${counts.viewed} viewed, ${counts.applied} applied.`}{" "}
+          LinkedIn's own “Viewed” and “Applied” labels are always colored too.
+        </p>
+        <button
+          type="button"
+          className="sk-btn sk-btn-sm"
+          disabled={remembered === 0}
+          onClick={() => setConfirmClear(true)}
+        >
+          Clear history
+        </button>
+      </div>
+
+      {confirmClear && (
+        <ConfirmDialog
+          title="Clear job history"
+          message={`Forget the ${remembered} job${remembered === 1 ? "" : "s"} Snapkey remembers? Jobs LinkedIn itself marks as viewed or applied stay colored.`}
+          confirmLabel="Clear"
+          onConfirm={() => {
+            setConfirmClear(false);
+            clearJobHistory().catch((error) => console.error("Error clearing job history:", error));
+          }}
+          onCancel={() => setConfirmClear(false)}
+        />
+      )}
     </div>
   );
 }

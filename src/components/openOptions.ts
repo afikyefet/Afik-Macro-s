@@ -1,5 +1,5 @@
 /** Sections of the Snapkey settings (options) page, addressed by URL hash. */
-export const OPTIONS_SECTIONS = ["profile", "documents", "suggestions", "autofill", "macros", "about"] as const;
+export const OPTIONS_SECTIONS = ["profile", "documents", "suggestions", "autofill", "linkedin", "macros", "about"] as const;
 export type OptionsSection = (typeof OPTIONS_SECTIONS)[number];
 
 /** storage.local key the popup writes so an already-open options tab jumps to the requested section. */
