@@ -155,7 +155,17 @@ export interface LlmResult {
  */
 export const LF_MESSAGES = {
   SCORE_JOB: "lf:scoreJob",
+  /** Popup → the LinkedIn tab's top frame. Answered with FilterStats on job pages; no answer elsewhere. */
+  STATS: "lf:stats",
 } as const;
+
+/** This page's filter counts, for the popup. */
+export interface FilterStats {
+  processed: number;
+  hidden: number;
+  dimmed: number;
+  highlighted: number;
+}
 
 export interface ScoreJobRequest {
   type: typeof LF_MESSAGES.SCORE_JOB;

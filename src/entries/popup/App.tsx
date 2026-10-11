@@ -6,7 +6,7 @@ import { processMacroVariables } from "~/utils/variables";
 import { isSiteBlocked } from "~/utils/settings";
 import { isLinkedInHost } from "~/utils/jobHistory";
 import { LinkedInPresets } from "./LinkedInPresets";
-import { getLfSettings, onLfSettingsChanged, updateLfSettings } from "~/utils/linkedinFilter";
+import { getLfSettings, LF_MESSAGES, onLfSettingsChanged, updateLfSettings, type FilterStats } from "~/utils/linkedinFilter";
 import { CAREER_AUTOFILL_MESSAGES, type CareerAutofillFillResponse } from "~/utils/careerProfile";
 import { Brand, ConfirmDialog, Kbd, Switch, useToast } from "~/components/controls";
 import { MacroEditor } from "~/components/MacroEditor";
@@ -45,6 +45,18 @@ function App() {
     getLfSettings().then((s) => setFilterEnabled(s.enabled));
     return onLfSettingsChanged((s) => setFilterEnabled(s.enabled));
   }, []);
+
+  const [filterStats, setFilterStats] = useState<FilterStats | null>(null);
+
+  useEffect(() => {
+    setFilterStats(null);
+    if (activeTabId === null || !filterEnabled || !currentHost || !isLinkedInHost(currentHost)) return;
+    // Only LinkedIn job pages answer; elsewhere, or before the content script loads, there's nothing to show.
+    chrome.tabs
+      .sendMessage(activeTabId, { type: LF_MESSAGES.STATS }, { frameId: 0 })
+      .then((stats: FilterStats | undefined) => setFilterStats(stats ?? null))
+      .catch(() => undefined);
+  }, [activeTabId, currentHost, filterEnabled]);
 
   const setFilter = (enabled: boolean) => {
     setFilterEnabled(enabled);
@@ -343,6 +355,12 @@ function App() {
                   onChange={setFilter}
                 />
               </div>
+            )}
+            {filterStats && (
+              <p className="job-stats" aria-live="polite">
+                {filterStats.processed} jobs checked · {filterStats.dimmed} dimmed · {filterStats.hidden} hidden ·{" "}
+                {filterStats.highlighted} highlighted
+              </p>
             )}
             {isLinkedInHost(currentHost) && <LinkedInPresets />}
           </div>

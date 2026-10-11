@@ -18,6 +18,7 @@ import {
 } from "~/utils/linkedinFilter";
 import { LinkedInLlmPanel } from "./LinkedInLlmPanel";
 import { LinkedInPresetsPanel } from "./LinkedInPresetsPanel";
+import { LinkedInTrackerPanel } from "./LinkedInTrackerPanel";
 
 interface Callbacks {
   onError: (message: string) => void;
@@ -454,6 +455,9 @@ export function LinkedInSection({ onError, onSaved }: Callbacks) {
 
       <div className="panel sk-card">
         <LinkedInPresetsPanel showToast={(message, type) => (type === "negative" ? onError(message) : onSaved())} />
+      </div>
+      <div className="panel sk-card">
+        <LinkedInTrackerPanel onError={onError} onSaved={onSaved} />
       </div>
       <div className="panel sk-card">
         <LinkedInLlmPanel onError={onError} />

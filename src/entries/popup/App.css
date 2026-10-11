@@ -126,6 +126,15 @@ body {
   grid-column: 1 / -1;
 }
 
+/* LinkedIn filter counts for this page */
+.job-stats {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--sk-text-muted);
+}
+
 /* LinkedIn: "Color-code jobs" label + viewed/applied legend */
 .job-legend {
   display: flex;
