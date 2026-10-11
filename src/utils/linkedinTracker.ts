@@ -5,6 +5,7 @@
  */
 
 import { recordJobStates } from "./jobHistory";
+import { normalizeName } from "./linkedinFilter";
 
 export const TRACKER_STATUSES = ["saved", "applied", "interviewing", "rejected"] as const;
 export type TrackerStatus = (typeof TRACKER_STATUSES)[number];
@@ -93,19 +94,6 @@ export function onTrackerChanged(cb: (tracker: Tracker) => void): () => void {
   return () => chrome.storage.onChanged.removeListener(listener);
 }
 
-/** Legal-form suffixes that vary between listings of the same company. */
-const COMPANY_SUFFIX = /[\s,]*(?:\b(?:ltd|limited|inc|incorporated|llc|corp|corporation|co|plc|gmbh)\b\.?|בע["״']?מ)$/;
-
-/** "GreenVibe Technologies LTD" and "greenvibe technologies, ltd." → "greenvibe technologies". */
-export function normalizeCompany(name: string): string {
-  let out = name.toLowerCase().replace(/\s+/g, " ").trim();
-  for (let prev = ""; prev !== out; ) {
-    prev = out;
-    out = out.replace(COMPANY_SUFFIX, "").trim();
-  }
-  return out;
-}
-
 /** Normalized company → latest applied time. Cached per tracker object, which each storage change replaces. */
 const companyIndexes = new WeakMap<Tracker, Map<string, number>>();
 
@@ -114,7 +102,7 @@ function companyIndex(tracker: Tracker): Map<string, number> {
   if (!index) {
     index = new Map();
     for (const job of Object.values(tracker)) {
-      const company = normalizeCompany(job.company);
+      const company = normalizeName(job.company);
       if (!company || job.appliedAt === undefined) continue;
       index.set(company, Math.max(job.appliedAt, index.get(company) ?? 0));
     }
@@ -125,7 +113,7 @@ function companyIndex(tracker: Tracker): Map<string, number> {
 
 /** appliedCompany rule: did the user apply to any job at this company in the last `days` days? */
 export function companyAppliedWithin(tracker: Tracker, company: string, days: number, now = Date.now()): boolean {
-  const key = normalizeCompany(company);
+  const key = normalizeName(company);
   const at = key ? companyIndex(tracker).get(key) : undefined;
   return at !== undefined && now - at <= days * DAY_MS;
 }

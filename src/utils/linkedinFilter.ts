@@ -270,6 +270,22 @@ export const DEFAULT_LF_SETTINGS: LfSettings = {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Legal-form suffixes that vary between listings of the same company ("בע״מ" arrives as "בע מ" after punctuation). */
+const LEGAL_SUFFIX = /\s(ltd|limited|inc|incorporated|llc|corp|corporation|co|plc|gmbh|בע מ)$/u;
+
+/**
+ * Case- and punctuation-insensitive name for comparing companies and titles across listings:
+ * "GreenVibe Technologies, LTD." → "greenvibe technologies", "Full-Stack Developer!" → "full stack developer".
+ */
+export function normalizeName(name: string): string {
+  let out = name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  for (let prev = ""; prev !== out; ) {
+    prev = out;
+    out = out.replace(LEGAL_SUFFIX, "").trim();
+  }
+  return out;
+}
+
 /** Years since devStartDate, one decimal. */
 export function yearsDev(profile: Pick<Profile, "devStartDate">, now = Date.now()): number {
   const start = Date.parse(profile.devStartDate);

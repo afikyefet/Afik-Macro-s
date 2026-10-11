@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { dedupeKey, evaluate, normalizeName, postedDays, RULES, stackCoverage, type RuleContext, type RuleInput } from "../src/content/linkedin/rules";
+import { dedupeKey, evaluate, postedDays, RULES, stackCoverage, type RuleContext, type RuleInput } from "../src/content/linkedin/rules";
 import type { JobCard } from "../src/content/linkedin/parse";
-import { DEFAULT_LF_SETTINGS, DEFAULT_PROFILE, type JobDetails, type LfSettings, type LlmResult, type RuleId } from "../src/utils/linkedinFilter";
+import { DEFAULT_LF_SETTINGS, DEFAULT_PROFILE, normalizeName, type JobDetails, type LfSettings, type LlmResult, type RuleId } from "../src/utils/linkedinFilter";
 
 const card = (over: Partial<JobCard> = {}): JobCard => ({
   jobId: "1",
@@ -139,6 +139,27 @@ describe("dedupe", () => {
   it("keys by normalized company and title", () => {
     expect(dedupeKey({ company: "Acme Ltd", title: "Full-Stack Developer!" })).toBe(dedupeKey({ company: "ACME", title: "full stack developer" }));
     expect(normalizeName("  Wix.com  Ltd. ")).toBe("wix com");
+  });
+});
+
+describe("appliedCompany", () => {
+  const DAY = 86_400_000;
+  const job = (company: string, appliedAt?: number) =>
+    ({ status: appliedAt === undefined ? "saved" : "applied", note: "", title: "Dev", company, url: "", at: 0, appliedAt }) as const;
+  const tracker = { "1": job("GreenVibe Technologies LTD", 10 * DAY), "2": job("Saved Only Inc") };
+
+  it("blocks jobs at a company applied to within the window, matching normalized names", () => {
+    const at = { now: 50 * DAY, tracker };
+    expect(run("appliedCompany", { card: { company: "greenvibe technologies" } }, { appliedCompanyDays: 90 }, at)).toEqual({
+      label: "Applied to company",
+      severity: "block",
+    });
+    expect(run("appliedCompany", { card: { company: "GreenVibe Technologies" } }, { appliedCompanyDays: 30 }, at)).toBeNull();
+    expect(run("appliedCompany", { card: { company: "Saved Only" } }, {}, at)).toBeNull();
+  });
+
+  it("does nothing without a tracker", () => {
+    expect(run("appliedCompany", { card: { company: "GreenVibe Technologies LTD" } })).toBeNull();
   });
 });
 

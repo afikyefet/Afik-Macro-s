@@ -4,7 +4,8 @@
  */
 
 import type { JobState } from "../../utils/jobHistory";
-import { yearsDev } from "../../utils/linkedinFilter";
+import { normalizeName, yearsDev } from "../../utils/linkedinFilter";
+import { companyAppliedWithin, type Tracker } from "../../utils/linkedinTracker";
 import type {
   JobDetails,
   LfSettings,
@@ -30,8 +31,10 @@ export interface RuleContext {
   settings: LfSettings;
   profile: Profile;
   now: number;
-  /** Same company + title already seen earlier this session under another job id. */
+  /** Same company + title already seen under another job id, this session or in the tracker. */
   isDuplicate?: boolean;
+  /** Snapkey's job tracker (saved / applied / …). */
+  tracker?: Tracker;
 }
 
 export type RuleResult = Omit<Reason, "ruleId">;
@@ -55,15 +58,6 @@ function wordMatcher(words: readonly string[]): RegExp | null {
   return matchers.get(words) ?? null;
 }
 
-/** "Acme Ltd." / "ACME, Inc" → "acme". */
-export function normalizeName(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
-    .replace(/\s+(ltd|inc|llc|corp|co|gmbh|limited|בע מ)$/u, "");
-}
-
 export const dedupeKey = (card: Pick<JobCard, "company" | "title">) =>
   `${normalizeName(card.company)}|${normalizeName(card.title)}`;
 
@@ -80,7 +74,7 @@ export function postedDays(text: string | undefined): number | null {
 const WORKPLACE_LABEL: Record<Workplace, string> = { onsite: "On-site", hybrid: "Hybrid", remote: "Remote" };
 
 /** The LLM wins over the description regexes for years, seniority and score; the regexes are the fallback. */
-const minYears = ({ details, llm }: RuleInput): number | null => (llm ? llm.min_years_overall : details?.yoe.min ?? null);
+export const minYears = ({ details, llm }: RuleInput): number | null => (llm ? llm.min_years_overall : details?.yoe.min ?? null);
 
 const yearsLabel = (years: number) => `${years}+ yrs`;
 
@@ -111,7 +105,7 @@ const WEB_LANGUAGES = ["TypeScript", "JavaScript"];
 
 /**
  * Rules by id. The engine runs those whose `settings.rules[id]` is on; description rules return null until the
- * job's details are known. The tracker rule (appliedCompany) slots in here as one more entry.
+ * job's details are known.
  */
 export const RULES: Partial<Record<RuleId, Rule>> = {
   titleExclude: ({ card }, { settings }) => {
@@ -146,6 +140,8 @@ export const RULES: Partial<Record<RuleId, Rule>> = {
   },
   hideReposted: ({ card }) => (card.reposted ? block("Reposted") : null),
   dedupe: (_, { isDuplicate }) => (isDuplicate ? warn("Duplicate") : null),
+  appliedCompany: ({ card }, { settings, tracker, now }) =>
+    tracker && companyAppliedWithin(tracker, card.company, settings.appliedCompanyDays, now) ? block("Applied to company") : null,
 
   maxYoe: (input, { profile }) => {
     const years = minYears(input);

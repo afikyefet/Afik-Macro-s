@@ -67,7 +67,7 @@ describe("renderFilter", () => {
   it("shows the score and collapses extra reasons", () => {
     const reasons = ["A", "B", "C", "D", "E"].map((label) => ({ ruleId: "titleExclude" as const, label, severity: "block" as const }));
     renderFilter(view([["1", { action: "dim", score: 81.6, reasons }]]));
-    const chips = Array.from(__testing.badgeRoot(li("1"))!.querySelectorAll(".chip")).map((c) => c.textContent);
+    const chips = Array.from(__testing.badgeRoot(li("1"))!.querySelectorAll(".badge > .chip")).map((c) => c.textContent);
     expect(chips).toEqual(["82", "A", "B", "C", "+2"]);
     // The why-list still names every reason.
     expect(__testing.badgeRoot(li("1"))!.querySelectorAll(".why li")).toHaveLength(5);
@@ -151,6 +151,43 @@ describe("badge", () => {
     // Other keys (Tab) still reach LinkedIn.
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, composed: true }));
     expect(cardKey).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("tracker status on the badge", () => {
+  const badge = () => __testing.badgeRoot(li("1"))!;
+  const render = (extras: CardExtras, verdict: Verdict = show, onStatus = vi.fn()) => {
+    renderFilter({ ...view([]), verdicts: [[li("1"), verdict, extras]], onStatus });
+    return onStatus;
+  };
+
+  it("gives a clean card a quiet badge that offers tracking", () => {
+    render({});
+    const el = li("1").querySelector(`[${LF_BADGE_ATTR}]`)!;
+    expect(el.getAttribute(LF_BADGE_ATTR)).toBe("quiet");
+    expect(li("1").getAttribute(LF_ATTR)).toBe("show");
+    expect(badgeText("1")).toContain("Track");
+  });
+
+  it("calls back with the status clicked, or null to untrack, without opening the job", () => {
+    const cardClick = vi.fn();
+    li("1").addEventListener("click", cardClick);
+    const onStatus = render({});
+    badge().querySelector<HTMLElement>('[data-action="status:applied"]')!.click();
+    expect(onStatus).toHaveBeenLastCalledWith(li("1"), "applied");
+    expect(cardClick).not.toHaveBeenCalled();
+    expect(badge().querySelector('[data-action="status:none"]')).toBeNull();
+
+    render({ status: "applied" }, show, onStatus);
+    badge().querySelector<HTMLElement>('[data-action="status:none"]')!.click();
+    expect(onStatus).toHaveBeenLastCalledWith(li("1"), null);
+  });
+
+  it("shows the tracked status as a chip and marks it pressed", () => {
+    render({ status: "interviewing" }, dim());
+    expect(li("1").querySelector(`[${LF_BADGE_ATTR}]`)!.getAttribute(LF_BADGE_ATTR)).toBe("");
+    expect(Array.from(badge().querySelectorAll(".badge > .chip")).map((c) => c.textContent)).toEqual(["Interviewing", "Senior title"]);
+    expect(badge().querySelector('[data-action="status:interviewing"]')!.getAttribute("aria-pressed")).toBe("true");
   });
 });
 

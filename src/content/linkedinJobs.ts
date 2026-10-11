@@ -21,12 +21,14 @@ import type { JobHistory, JobState } from "../utils/jobHistory";
 import { SELECTORS as S } from "./linkedin/selectors";
 import type { HealthField, JobCard } from "./linkedin/parse";
 import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref, readDetail, textLines } from "./linkedin/parse";
-import { dedupeKey, evaluate } from "./linkedin/rules";
+import { dedupeKey, evaluate, minYears, stackCoverage } from "./linkedin/rules";
 import { extractDetails } from "./linkedin/extract";
 import { clearFilter, LF_BADGE_ATTR, renderFilter, type CardExtras } from "./linkedin/filterUi";
 import { jobData, loadJobData, requestScore, saveDetails, sweepJobData, type JobData } from "../utils/linkedinCache";
-import type { LfSettings, Profile, Verdict } from "../utils/linkedinFilter";
-import { getLfSettings, getProfile, onLfSettingsChanged, onProfileChanged, updateLfSettings } from "../utils/linkedinFilter";
+import type { FilterStats, LfSettings, Profile, Verdict } from "../utils/linkedinFilter";
+import { getLfSettings, getProfile, LF_MESSAGES, onLfSettingsChanged, onProfileChanged, updateLfSettings } from "../utils/linkedinFilter";
+import type { Tracker, TrackerStatus } from "../utils/linkedinTracker";
+import { getTracker, onTrackerChanged, removeTrackedJob, updateTrackedJob } from "../utils/linkedinTracker";
 import {
   getJobHistory,
   isLinkedInHost,
@@ -63,6 +65,14 @@ let lastCards = new Map<Element, string>();
 let lastDegraded: HealthField[] = [];
 /** Normalized company + title → first job id seen this session. */
 const dedupeFirst = new Map<string, string>();
+let tracker: Tracker = {};
+/**
+ * Normalized company + title → tracked job id, so a repost of a job saved or applied to in an earlier session counts as a duplicate.
+ * shortcut: jobs only viewed in earlier sessions aren't remembered; store (company, title) per job if that's wanted.
+ */
+let trackedKeys = new Map<string, string>();
+/** Latest verdict of every job evaluated this session, for the popup's stats. */
+const sessionVerdicts = new Map<string, Verdict>();
 /** Description text of jobs opened this session, for LLM scoring on click. Memory only, never stored. */
 const descriptions = new Map<string, string>();
 /** Why the last LLM score failed (no key, budget, auth…), shown in the filter bar until one succeeds. */
@@ -271,16 +281,25 @@ function readOpenJob(url: URL): void {
   if (lf.llm.enabled && lf.llm.autoScore) score(detail.jobId);
 }
 
-/** LLM state on a card: its verdict line, a pending or failed score, or a Score control once its description was read. */
-function cardExtras(jobId: string, data: JobData | undefined): CardExtras | undefined {
-  if (!lf?.llm.enabled) return undefined;
-  if (data?.llm) return { note: data.llm.one_line_verdict };
-  if (data?.scoring) return { llm: data.scoring };
-  return descriptions.has(jobId) ? { llm: "ready" } : undefined;
+/** Tracker status, and LLM state: its verdict line, a pending or failed score, or a Score control once the description was read. */
+function cardExtras(jobId: string, data: JobData | undefined): CardExtras {
+  const extras: CardExtras = { status: tracker[jobId]?.status };
+  if (!lf?.llm.enabled) return extras;
+  if (data?.llm) extras.note = data.llm.one_line_verdict;
+  else if (data?.scoring) extras.llm = data.scoring;
+  else if (descriptions.has(jobId)) extras.llm = "ready";
+  return extras;
+}
+
+function setTracker(next: Tracker): void {
+  tracker = next;
+  trackedKeys = new Map(Object.entries(next).map(([id, job]) => [dedupeKey(job), id]));
 }
 
 function isDuplicate(card: JobCard): boolean {
   const key = dedupeKey(card);
+  const tracked = trackedKeys.get(key);
+  if (tracked !== undefined && tracked !== card.jobId) return true;
   const first = dedupeFirst.get(key);
   if (first === undefined) dedupeFirst.set(key, card.jobId);
   return first !== undefined && first !== card.jobId;
@@ -298,7 +317,7 @@ function runFilter(): void {
     clearFilter();
     return;
   }
-  const ctx = { settings: lf, profile, now: Date.now() };
+  const ctx = { settings: lf, profile, now: Date.now(), tracker };
   const verdicts: [Element, Verdict, CardExtras?][] = [];
   for (const [host, id] of lastCards) {
     const card = parsedCards.get(id);
@@ -306,7 +325,9 @@ function runFilter(): void {
     const data = jobData(id);
     // Cached LLM results count only while LLM scoring is on; the description regexes are the fallback.
     const input = { card, details: data?.details, llm: lf.llm.enabled ? data?.llm : undefined, historyState: history[id]?.state };
-    verdicts.push([host, evaluate(input, { ...ctx, isDuplicate: isDuplicate(card) }), cardExtras(id, data)]);
+    const verdict = evaluate(input, { ...ctx, isDuplicate: isDuplicate(card) });
+    sessionVerdicts.set(id, verdict);
+    verdicts.push([host, verdict, cardExtras(id, data)]);
   }
   renderFilter({
     settings: lf,
@@ -318,7 +339,42 @@ function runFilter(): void {
       const id = lastCards.get(host);
       if (id) score(id);
     },
+    onStatus: track,
   });
+}
+
+/** Status from a card's badge → tracker, with what the CSV export needs about the job at this moment. */
+function track(host: Element, status: TrackerStatus | null): void {
+  const id = lastCards.get(host);
+  const card = id === undefined ? undefined : parsedCards.get(id);
+  if (!id || !card) return;
+  if (!status) {
+    removeTrackedJob(id).catch(logError("untrack job"));
+    return;
+  }
+  const data = jobData(id);
+  const llm = lf?.llm.enabled ? data?.llm : undefined;
+  const coverage = data?.details && profile ? stackCoverage(data.details, profile) : null;
+  updateTrackedJob(id, {
+    status,
+    title: card.title,
+    company: card.company,
+    url: `https://www.linkedin.com/jobs/view/${id}/`,
+    score: sessionVerdicts.get(id)?.score,
+    yrs: minYears({ card, details: data?.details, llm }),
+    missingMustHaves: llm?.missing_must_haves ?? coverage?.missing ?? [],
+  }).catch(logError("track job"));
+}
+
+/**
+ * Popup → this tab: counts over the jobs evaluated this session. No answer off job pages or with the filter off.
+ * shortcut: jobs scrolled past keep the verdict they had then; re-evaluate them all if exact counts after a rule change matter.
+ */
+function answerStats(message: unknown, _sender: chrome.runtime.MessageSender, sendResponse: (stats: FilterStats) => void): void {
+  if ((message as { type?: unknown } | null)?.type !== LF_MESSAGES.STATS) return;
+  if (!filterOn() || !detectPage(new URL(location.href))) return;
+  const count = (action: Verdict["action"]) => [...sessionVerdicts.values()].filter((v) => v.action === action).length;
+  sendResponse({ processed: sessionVerdicts.size, hidden: count("hide"), dimmed: count("dim"), highlighted: count("highlight") });
 }
 
 function scan(): void {
@@ -376,7 +432,9 @@ function applyState(): void {
 
 export async function initializeLinkedInJobs(): Promise<void> {
   if (window.top !== window || !isLinkedInHost(location.hostname)) return;
-  [settings, history, lf, profile] = await Promise.all([getSettings(), getJobHistory(), getLfSettings(), getProfile()]);
+  let tracked: Tracker;
+  [settings, history, lf, profile, tracked] = await Promise.all([getSettings(), getJobHistory(), getLfSettings(), getProfile(), getTracker()]);
+  setTracker(tracked);
   if (lf.enabled) sweepJobData().catch(logError("clear expired job details"));
 
   document.addEventListener("click", onClick, true);
@@ -396,6 +454,11 @@ export async function initializeLinkedInJobs(): Promise<void> {
     profile = next;
     runFilter();
   });
+  onTrackerChanged((next) => {
+    setTracker(next);
+    runFilter();
+  });
+  chrome.runtime.onMessage.addListener(answerStats);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", applyState, { once: true });

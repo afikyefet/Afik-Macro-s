@@ -5,6 +5,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { initializeLinkedInJobs } from "../src/content/linkedinJobs";
 import { __testing as ui } from "../src/content/linkedin/filterUi";
 import { DETAILS_PREFIX } from "../src/utils/linkedinCache";
+import { JOB_HISTORY_KEY } from "../src/utils/jobHistory";
+import { TRACKER_KEY } from "../src/utils/linkedinTracker";
 import { DEFAULT_LF_SETTINGS, LF_LLM_KEY, LF_MESSAGES, LF_SETTINGS_KEY, type LlmResult } from "../src/utils/linkedinFilter";
 
 // The whole content-side flow on the captured new-layout page: scan → parse cards → read the open job's
@@ -19,6 +21,8 @@ const store: Record<string, unknown> = {
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const requested: unknown[] = [];
 const sendMessage = vi.fn();
+const onMessage = vi.fn();
+const storageListener = vi.fn();
 
 const RESULT: LlmResult = {
   min_years_overall: 4,
@@ -38,7 +42,7 @@ const RESULT: LlmResult = {
 
 const host = () => document.querySelector(`[componentkey="job-card-component-ref-${JOB}"]`)!;
 const badge = () => ui.badgeRoot(host());
-const chips = () => Array.from(badge()?.querySelectorAll(".chip") ?? []).map((c) => c.textContent);
+const chips = () => Array.from(badge()?.querySelectorAll(".badge > .chip") ?? []).map((c) => c.textContent);
 
 beforeAll(async () => {
   vi.stubGlobal("chrome", {
@@ -53,9 +57,9 @@ beforeAll(async () => {
         remove: vi.fn(),
         getKeys: vi.fn(async () => Object.keys(store)),
       },
-      onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      onChanged: { addListener: storageListener, removeListener: vi.fn() },
     },
-    runtime: { sendMessage },
+    runtime: { sendMessage, onMessage: { addListener: onMessage } },
   });
   document.body.innerHTML = readFileSync(path.join(__dirname, "fixtures", "linkedin", "search-results.html"), "utf-8");
   await initializeLinkedInJobs();
@@ -83,6 +87,44 @@ describe("job filter on a live-shaped page", () => {
     expect(message.descriptionText).toContain("• 4+ years of work experience with Amazon Web Services (AWS)");
     expect(badge()!.querySelector(".why p")!.textContent).toBe(RESULT.one_line_verdict);
     expect(chips()).toContain("Senior level");
+  });
+
+  it("tracks a job from its badge with a snapshot for the CSV, and marks it applied in the job history", async () => {
+    badge()!.querySelector<HTMLElement>('[data-action="status:applied"]')!.click();
+    await vi.waitFor(() => expect((store[TRACKER_KEY] as Record<string, unknown>)?.[JOB]).toBeDefined());
+    expect((store[TRACKER_KEY] as Record<string, unknown>)[JOB]).toMatchObject({
+      status: "applied",
+      title: "Senior Full Stack Engineer",
+      company: "GreenVibe Technologies LTD",
+      url: `https://www.linkedin.com/jobs/view/${JOB}/`,
+      score: 41,
+      yrs: 4,
+      missingMustHaves: ["AWS"],
+    });
+    await vi.waitFor(() => expect((store[JOB_HISTORY_KEY] as Record<string, { state: string }>)?.[JOB]?.state).toBe("applied"));
+  });
+
+  it("answers the popup's stats request with this session's counts", () => {
+    const listener = onMessage.mock.calls[0][0];
+    const sendResponse = vi.fn();
+    listener({ type: LF_MESSAGES.STATS }, {}, sendResponse);
+    expect(sendResponse).toHaveBeenCalledWith({ processed: 6, hidden: 0, dimmed: expect.any(Number), highlighted: 0 });
+    expect(sendResponse.mock.calls[0][0].dimmed).toBeGreaterThan(0);
+
+    const other = vi.fn();
+    listener({ type: "something-else" }, {}, other);
+    expect(other).not.toHaveBeenCalled();
+  });
+
+  it("marks a repost of a job tracked in an earlier session as a duplicate", async () => {
+    const earlier = { status: "saved", note: "", title: "Full Stack Engineer", company: "Astelia Ltd.", url: "", at: 1 };
+    const tracker = { ...(store[TRACKER_KEY] as object), "1000000001": earlier };
+    for (const [listener] of storageListener.mock.calls) listener({ [TRACKER_KEY]: { newValue: tracker } }, "local");
+    const reasons = () => {
+      const card = document.querySelector('[componentkey="job-card-component-ref-4436033772"]')!;
+      return Array.from(ui.badgeRoot(card)?.querySelectorAll(".why li") ?? []).map((li) => li.textContent);
+    };
+    await vi.waitFor(() => expect(reasons().some((r) => r?.includes("Duplicate"))).toBe(true));
   });
 
   it("never reads the API key or the whole storage", () => {

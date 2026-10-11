@@ -7,6 +7,7 @@
 
 import { tokensCss } from "../../brand/tokens";
 import type { LfSettings, Reason, RuleId, Verdict } from "../../utils/linkedinFilter";
+import { TRACKER_STATUSES, type TrackerStatus } from "../../utils/linkedinTracker";
 import type { HealthField } from "./parse";
 
 export const LF_ATTR = "data-lf";
@@ -22,6 +23,8 @@ export interface CardExtras {
   note?: string;
   /** "ready" offers a Score control; an error offers it again as a retry. */
   llm?: "ready" | "pending" | { error: string };
+  /** The job's status in Snapkey's tracker; the reasons panel always offers to set it. */
+  status?: TrackerStatus;
 }
 
 export interface FilterView {
@@ -33,6 +36,8 @@ export interface FilterView {
   notice?: string;
   onPatch: (patch: Partial<LfSettings>) => void;
   onScore?: (host: Element) => void;
+  /** null = stop tracking. */
+  onStatus?: (host: Element, status: TrackerStatus | null) => void;
 }
 
 const PAGE_CSS = `
@@ -41,7 +46,9 @@ const PAGE_CSS = `
 [${LF_ATTR}="dim"]:hover, [${LF_ATTR}="dim"]:focus-within { opacity: 0.92; }
 html:not([${PEEK_ATTR}]) [${LF_ATTR}="hide"] { display: none !important; }
 html[${PEEK_ATTR}] [${LF_ATTR}="hide"] { opacity: 0.38; outline: 1px dashed rgba(127, 127, 127, 0.6); outline-offset: -1px; }
-[${LF_ATTR}="highlight"] { box-shadow: inset 0 0 0 2px #7c5cff; }`;
+[${LF_ATTR}="highlight"] { box-shadow: inset 0 0 0 2px #7c5cff; }
+[${LF_BADGE_ATTR}="quiet"] { opacity: 0; transition: opacity 120ms; }
+:hover > [${LF_BADGE_ATTR}="quiet"], [${LF_BADGE_ATTR}="quiet"]:focus-within { opacity: 1; }`;
 
 const SEVERITY_WORD: Record<Reason["severity"], string> = { block: "Filtered", warn: "Heads-up", boost: "Match", info: "Info" };
 
@@ -77,7 +84,10 @@ ${tokensCss(":host")}
 .why p { margin: 6px 0 0; unicode-bidi: isolate; }
 .why .err { color: var(--sk-danger); }
 button.chip { font: inherit; cursor: pointer; }
-button.chip:hover { border-color: var(--sk-accent); }`;
+button.chip:hover { border-color: var(--sk-accent); }
+.status { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.status button.chip::before { display: none; }
+.status button[aria-pressed="true"] { border-color: var(--sk-accent); background: var(--sk-accent-soft); }`;
 
 const BAR_CSS = `
 ${tokensCss(":host")}
@@ -128,6 +138,8 @@ const QUICK_RULES: readonly { id: RuleId; label: string }[] = [
 
 const MAX_CHIPS = 3;
 
+const STATUS_LABEL: Record<TrackerStatus, string> = { saved: "Saved", applied: "Applied", interviewing: "Interviewing", rejected: "Rejected" };
+
 const escapeHtml = (text: string) =>
   text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
@@ -158,11 +170,21 @@ function llmChip(llm: CardExtras["llm"]): string {
   return llm ? `<button type="button" class="chip warn" data-action="score">Retry score</button>` : "";
 }
 
+function statusHtml(status: TrackerStatus | undefined): string {
+  const buttons = TRACKER_STATUSES.map(
+    (s) => `<button type="button" class="chip" data-action="status:${s}" aria-pressed="${s === status}">${STATUS_LABEL[s]}</button>`
+  );
+  if (status) buttons.push(`<button type="button" class="chip" data-action="status:none">Untrack</button>`);
+  return `<div class="status" role="group" aria-label="Track this job">${buttons.join("")}</div>`;
+}
+
 function badgeHtml(verdict: Verdict, extras: CardExtras = {}): string {
   const chips = verdict.reasons.slice(0, MAX_CHIPS).map((r) => `<span class="chip ${r.severity}" dir="auto">${escapeHtml(r.label)}</span>`);
   if (verdict.reasons.length > MAX_CHIPS) chips.push(`<span class="chip more">+${verdict.reasons.length - MAX_CHIPS}</span>`);
   if (verdict.score !== undefined) chips.unshift(`<span class="chip score">${Math.round(verdict.score)}</span>`);
+  if (extras.status) chips.unshift(`<span class="chip boost">${STATUS_LABEL[extras.status]}</span>`);
   chips.push(llmChip(extras.llm));
+  if (!chips.some(Boolean)) chips.push(`<span class="chip more">Track</span>`);
   const title =
     verdict.action === "hide" ? "Hidden by Snapkey" : verdict.action === "dim" ? "Dimmed by Snapkey" : "Snapkey";
   const items = verdict.reasons
@@ -170,7 +192,7 @@ function badgeHtml(verdict: Verdict, extras: CardExtras = {}): string {
     .join("");
   const note = extras.note ? `<p dir="auto">${escapeHtml(extras.note)}</p>` : "";
   const error = typeof extras.llm === "object" ? `<p class="err">${escapeHtml(extras.llm.error)}</p>` : "";
-  return `${chips.join("")}<div class="why" role="tooltip"><div class="why-title">${title}</div><ul>${items}</ul>${note}${error}</div>`;
+  return `${chips.join("")}<div class="why" role="tooltip"><div class="why-title">${title}</div><ul>${items}</ul>${note}${error}${statusHtml(extras.status)}</div>`;
 }
 
 function createBadge(host: Element): Badge {
@@ -185,14 +207,16 @@ function createBadge(host: Element): Badge {
   box.addEventListener("click", (event) => {
     event.stopPropagation();
     event.preventDefault();
-    if ((event.target as Element).closest('[data-action="score"]')) current?.onScore?.(host);
+    const action = (event.target as Element).closest<HTMLElement>("[data-action]")?.dataset.action;
+    if (action === "score") current?.onScore?.(host);
+    else if (action?.startsWith("status:")) current?.onStatus?.(host, action === "status:none" ? null : (action.slice(7) as TrackerStatus));
     else box.classList.toggle("open");
   });
   box.addEventListener("keydown", (event) => {
     const { key } = event as KeyboardEvent;
     if (key !== "Enter" && key !== " ") return;
     event.stopPropagation();
-    // The Score button turns Enter / Space into its own click.
+    // Buttons (Score, status) turn Enter / Space into their own click.
     if ((event.target as Element).closest("[data-action]")) return;
     event.preventDefault();
     box.classList.toggle("open");
@@ -201,7 +225,10 @@ function createBadge(host: Element): Badge {
 }
 
 function paintCard(host: Element, verdict: Verdict, extras: CardExtras = {}): void {
-  if (verdict.action === "show" && verdict.reasons.length === 0 && verdict.score === undefined && !extras.llm && !extras.note) {
+  const quiet =
+    verdict.action === "show" && verdict.reasons.length === 0 && verdict.score === undefined && !extras.llm && !extras.note && !extras.status;
+  // A clean card gets a badge only to offer tracking, and it shows on hover / keyboard focus.
+  if (quiet && !current?.onStatus) {
     unpaintCard(host);
     return;
   }
@@ -213,6 +240,8 @@ function paintCard(host: Element, verdict: Verdict, extras: CardExtras = {}): vo
   }
   // LinkedIn re-renders cards and can drop the badge; it is re-attached on the next pass.
   if (badge.el.parentElement !== host) host.appendChild(badge.el);
+  const mode = quiet ? "quiet" : "";
+  if (badge.el.getAttribute(LF_BADGE_ATTR) !== mode) badge.el.setAttribute(LF_BADGE_ATTR, mode);
   const sig = JSON.stringify([verdict.action, verdict.score, verdict.reasons, extras]);
   if (badge.sig === sig) return;
   badge.sig = sig;

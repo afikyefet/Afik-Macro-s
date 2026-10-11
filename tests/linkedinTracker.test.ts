@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JOB_HISTORY_KEY } from "../src/utils/jobHistory";
+import { normalizeName } from "../src/utils/linkedinFilter";
 import {
   companyAppliedWithin,
   getTracker,
-  normalizeCompany,
   onTrackerChanged,
   removeTrackedJob,
   TRACKER_KEY,
@@ -19,7 +19,7 @@ function job(overrides: Partial<TrackedJob> = {}): TrackedJob {
   return { status: "saved", note: "", title: "Full Stack Developer", company: "Acme", url: "", at: 1, ...overrides };
 }
 
-describe("normalizeCompany", () => {
+describe("normalizeName", () => {
   it.each([
     ["GreenVibe Technologies LTD", "greenvibe technologies"],
     ["greenvibe technologies, ltd.", "greenvibe technologies"],
@@ -31,7 +31,7 @@ describe("normalizeCompany", () => {
     ["Zinc", "zinc"],
     ["Coolco", "coolco"],
   ])("%j → %j", (name, expected) => {
-    expect(normalizeCompany(name)).toBe(expected);
+    expect(normalizeName(name)).toBe(expected);
   });
 });
 
