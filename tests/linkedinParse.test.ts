@@ -2,11 +2,13 @@ import { readFileSync } from "fs";
 import path from "path";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  blockText,
   collectCards,
   degradedFields,
   detectPage,
   findCards,
   parseCard,
+  readDetail,
   textLines,
   type JobCard,
 } from "../src/content/linkedin/parse";
@@ -56,7 +58,9 @@ function classicCard(id: string, o: CardOptions = {}): string {
 const occluded = (id: string) => `<li class="occludable-update" data-occludable-job-id="${id}"></li>`;
 const list = (...items: string[]) => `<div class="scaffold-layout__list"><ul>${items.join("")}</ul></div>`;
 
-const NEW_LAYOUT = readFileSync(path.join(__dirname, "fixtures", "linkedin", "search-results.html"), "utf-8");
+const fixture = (name: string) => readFileSync(path.join(__dirname, "fixtures", "linkedin", name), "utf-8");
+const NEW_LAYOUT = fixture("search-results.html");
+const CLASSIC_DETAIL = fixture("classic-detail.html");
 
 const url = (path: string) => new URL(`https://www.linkedin.com${path}`);
 const SEARCH = url("/jobs/search/?keywords=react");
@@ -264,6 +268,70 @@ describe("collectCards", () => {
     document.body.innerHTML = list(classicCard("1", { company: "" }));
     expect(collectCards(findCards(document), cache).fresh).toEqual([]);
     expect(cache.size).toBe(0);
+  });
+});
+
+describe("blockText", () => {
+  it("puts each paragraph, list item and line break on its own line, and skips buttons", () => {
+    document.body.innerHTML = `<div id="x"><h2>About</h2><div><p>One  <b>bold</b></p><p><br></p><ul><li>• Two</li><li>Three</li></ul>
+      <p>Four<br>Five</p>Six<button>See more</button></div></div>`;
+    expect(blockText(document.getElementById("x")!).split("\n")).toEqual(["About", "One bold", "• Two", "Three", "Four", "Five", "Six"]);
+  });
+});
+
+describe("readDetail", () => {
+  it("reads the new layout's description with the job id from its componentkey", () => {
+    document.body.innerHTML = NEW_LAYOUT;
+    const detail = readDetail(document, url("/jobs/search-results/?currentJobId=999&keywords=x"));
+    expect(detail?.jobId).toBe("4473487960");
+    expect(detail?.applicantsText).toBe("28 applicants");
+    expect(detail?.descriptionText.split("\n")).toEqual([
+      "About the job",
+      "Synthetic fixture text: we build sensing products for the construction industry.",
+      "We are looking for an independent Full-Stack Developer to own our web application end to end.",
+      "Requirements:",
+      "4+ years of experience in full stack development",
+      "Experience with React and Node.js",
+      "AWS experience – an advantage",
+      "Requirements added by the job poster",
+      "• 4+ years of work experience with Amazon Web Services (AWS)",
+    ]);
+  });
+
+  it("waits while the new layout's description is still loading", () => {
+    document.body.innerHTML = `<div componentkey="JobDetails_AboutTheJob_123"><div><div></div></div></div>`;
+    expect(readDetail(document, url("/jobs/search-results/"))).toBeNull();
+  });
+
+  it("reads the classic pane when its title links to the job in the URL", () => {
+    document.body.innerHTML = CLASSIC_DETAIL;
+    const detail = readDetail(document, url("/jobs/search/?currentJobId=4477122203&keywords=x"));
+    expect(detail).toMatchObject({ jobId: "4477122203", applicantsText: "Over 100 applicants" });
+    expect(detail?.descriptionText.split("\n")).toEqual([
+      "About the job",
+      "We build trading infrastructure.",
+      "Requirements:",
+      "3+ years of experience with Java",
+      "Experience with Docker",
+      "Python – an advantage",
+      "Kubernetes - a plus",
+    ]);
+  });
+
+  it("ignores a classic pane that still shows the previous job", () => {
+    document.body.innerHTML = CLASSIC_DETAIL;
+    expect(readDetail(document, url("/jobs/search/?currentJobId=4477122204"))).toBeNull();
+    expect(readDetail(document, url("/jobs/search/"))).toBeNull();
+  });
+
+  it("trusts the job id of a /jobs/view/ page", () => {
+    document.body.innerHTML = `<main><div id="job-details"><p>Build things.</p></div></main>`;
+    expect(readDetail(document, url("/jobs/view/555/"))).toMatchObject({ jobId: "555", descriptionText: "Build things." });
+  });
+
+  it("skips a job already read", () => {
+    document.body.innerHTML = NEW_LAYOUT;
+    expect(readDetail(document, url("/jobs/search-results/"), (id) => id === "4473487960")).toBeNull();
   });
 });
 

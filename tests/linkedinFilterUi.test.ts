@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { __testing, clearFilter, LF_ATTR, LF_BADGE_ATTR, renderFilter, type FilterView } from "../src/content/linkedin/filterUi";
+import { __testing, clearFilter, LF_ATTR, LF_BADGE_ATTR, renderFilter, type CardExtras, type FilterView } from "../src/content/linkedin/filterUi";
 import { DEFAULT_LF_SETTINGS, type LfSettings, type Verdict } from "../src/utils/linkedinFilter";
 
 const PAGE = `<ul class="list">
@@ -151,6 +151,63 @@ describe("badge", () => {
     // Other keys (Tab) still reach LinkedIn.
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, composed: true }));
     expect(cardKey).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("LLM on the badge", () => {
+  const withExtras = (extras: CardExtras, verdict: Verdict = show, over: Partial<FilterView> = {}): FilterView => ({
+    ...view([]),
+    verdicts: [[li("1"), verdict, extras]],
+    ...over,
+  });
+  const badge = () => __testing.badgeRoot(li("1"))!;
+
+  it("offers a Score control on a job with no flags, and calls back without opening the job or the reasons", () => {
+    const onScore = vi.fn();
+    const cardClick = vi.fn();
+    li("1").addEventListener("click", cardClick);
+    renderFilter(withExtras({ llm: "ready" }, show, { onScore }));
+
+    const button = badge().querySelector<HTMLElement>('[data-action="score"]')!;
+    expect(button.textContent).toBe("Score");
+    button.click();
+    expect(onScore).toHaveBeenCalledWith(li("1"));
+    expect(cardClick).not.toHaveBeenCalled();
+    expect(badge().querySelector(".badge")!.classList.contains("open")).toBe(false);
+  });
+
+  it("lets Enter on the Score control reach the button and not the card", () => {
+    const cardKey = vi.fn();
+    li("1").addEventListener("keydown", cardKey);
+    renderFilter(withExtras({ llm: "ready" }));
+    const button = badge().querySelector<HTMLElement>('[data-action="score"]')!;
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true });
+    button.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+    expect(cardKey).not.toHaveBeenCalled();
+  });
+
+  it("shows a pending score, then the error with a retry", () => {
+    renderFilter(withExtras({ llm: "pending" }));
+    expect(badgeText("1")).toContain("Scoring…");
+    expect(badge().querySelector('[data-action="score"]')).toBeNull();
+
+    renderFilter(withExtras({ llm: { error: "Add your Anthropic API key in Snapkey settings to score jobs." } }));
+    expect(badge().querySelector('[data-action="score"]')!.textContent).toBe("Retry score");
+    expect(badge().querySelector(".why .err")!.textContent).toContain("Add your Anthropic API key");
+  });
+
+  it("shows the LLM's verdict line with the reasons, escaped", () => {
+    renderFilter(withExtras({ note: "Good fit <b>but</b> backend-heavy." }, { action: "show", score: 72, reasons: [] }));
+    expect(badge().querySelector(".why p")!.textContent).toBe("Good fit <b>but</b> backend-heavy.");
+    expect(badge().querySelector(".why b")).toBeNull();
+  });
+
+  it("shows a notice in the bar", () => {
+    renderFilter(withExtras({}, dim(), { notice: "Daily LLM budget of 150 calls is used up." }));
+    expect(__testing.barRoot()!.querySelector(".warn-dot")).not.toBeNull();
+    clickBar("expand");
+    expect(barText()).toContain("Daily LLM budget of 150 calls is used up.");
   });
 });
 

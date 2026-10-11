@@ -10,7 +10,8 @@
  * The page is only touched through one data attribute and one <style>. No nodes are moved, so this
  * coexists with LinkedIn's own scripts and with other job-board extensions that edit the cards.
  *
- * The same scan feeds the job filter (./linkedin/*): parsed cards → rules → dim / hide / badges.
+ * The same scan feeds the job filter (./linkedin/*): parsed cards → rules → dim / hide / badges. The open job's
+ * description adds details (years, stack, signals) and, when the user opts in, an LLM score from the background.
  * Either feature keeps the observer running; each one can be switched off on its own.
  */
 
@@ -19,9 +20,11 @@ import { DEFAULT_SETTINGS, getSettings, onSettingsChanged } from "../utils/setti
 import type { JobHistory, JobState } from "../utils/jobHistory";
 import { SELECTORS as S } from "./linkedin/selectors";
 import type { HealthField, JobCard } from "./linkedin/parse";
-import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref, textLines } from "./linkedin/parse";
+import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref, readDetail, textLines } from "./linkedin/parse";
 import { dedupeKey, evaluate } from "./linkedin/rules";
-import { clearFilter, LF_BADGE_ATTR, renderFilter } from "./linkedin/filterUi";
+import { extractDetails } from "./linkedin/extract";
+import { clearFilter, LF_BADGE_ATTR, renderFilter, type CardExtras } from "./linkedin/filterUi";
+import { jobData, loadJobData, requestScore, saveDetails, sweepJobData, type JobData } from "../utils/linkedinCache";
 import type { LfSettings, Profile, Verdict } from "../utils/linkedinFilter";
 import { getLfSettings, getProfile, onLfSettingsChanged, onProfileChanged, updateLfSettings } from "../utils/linkedinFilter";
 import {
@@ -60,6 +63,12 @@ let lastCards = new Map<Element, string>();
 let lastDegraded: HealthField[] = [];
 /** Normalized company + title → first job id seen this session. */
 const dedupeFirst = new Map<string, string>();
+/** Description text of jobs opened this session, for LLM scoring on click. Memory only, never stored. */
+const descriptions = new Map<string, string>();
+/** Why the last LLM score failed (no key, budget, auth…), shown in the filter bar until one succeeds. */
+let scoreNotice: string | undefined;
+
+const logError = (what: string) => (error: unknown) => console.error(`Snapkey: failed to ${what}:`, error);
 
 /**
  * LinkedIn's own badge: the classic footer class, or a bare "Viewed" / "Applied" line on new-layout cards.
@@ -217,6 +226,8 @@ function readCards(cards: Map<Element, string>, url: URL): void {
   lastCards = cards;
   lastDegraded = [];
   if (!detectPage(url)) return;
+  // Years and scores of jobs read in earlier sessions; re-render once they arrive.
+  if (filterOn()) loadJobData(cards.values()).then((found) => found && runFilter(), logError("read cached job details"));
   const { cards: parsed, fresh } = collectCards(cards, parsedCards);
   if (fresh.length > 0 && import.meta.env.MODE === "development") console.table(fresh);
   lastDegraded = degradedFields(parsed);
@@ -226,6 +237,46 @@ function readCards(cards: Map<Element, string>, url: URL): void {
     warnedHealth.add(key);
     console.warn(`Snapkey: LinkedIn's job cards changed, "${field}" is missing on most of them. Update src/content/linkedin/selectors.ts.`);
   }
+}
+
+/** "Title | Company | LinkedIn" (job pages may prefix a notification count): the open job when it has no card. */
+function titleAndCompany(jobId: string): [string, string] {
+  const card = parsedCards.get(jobId);
+  if (card) return [card.title, card.company];
+  const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
+  return parts.length >= 3 ? [parts[0], parts[1]] : ["", ""];
+}
+
+function score(jobId: string): void {
+  const descriptionText = descriptions.get(jobId);
+  if (!descriptionText || !lf?.llm.enabled) return;
+  const [title, company] = titleAndCompany(jobId);
+  requestScore({ jobId, title, company, descriptionText }).then(() => {
+    const scoring = jobData(jobId)?.scoring;
+    scoreNotice = typeof scoring === "object" ? scoring.error : undefined;
+    runFilter();
+  }, logError("score job"));
+  runFilter();
+}
+
+/** Reads the open job's description once per session: details for the rules, and the LLM score when automatic. */
+function readOpenJob(url: URL): void {
+  if (!filterOn() || !lf || !detectPage(url)) return;
+  const detail = readDetail(document, url, (id) => descriptions.has(id));
+  if (!detail) return;
+  descriptions.set(detail.jobId, detail.descriptionText);
+  // Its LLM score may be cached from an earlier session (the open job can be one without a card).
+  loadJobData([detail.jobId]).then((found) => found && runFilter(), logError("read cached job details"));
+  saveDetails(extractDetails(detail.jobId, detail.descriptionText, detail.applicantsText)).catch(logError("save job details"));
+  if (lf.llm.enabled && lf.llm.autoScore) score(detail.jobId);
+}
+
+/** LLM state on a card: its verdict line, a pending or failed score, or a Score control once its description was read. */
+function cardExtras(jobId: string, data: JobData | undefined): CardExtras | undefined {
+  if (!lf?.llm.enabled) return undefined;
+  if (data?.llm) return { note: data.llm.one_line_verdict };
+  if (data?.scoring) return { llm: data.scoring };
+  return descriptions.has(jobId) ? { llm: "ready" } : undefined;
 }
 
 function isDuplicate(card: JobCard): boolean {
@@ -248,13 +299,26 @@ function runFilter(): void {
     return;
   }
   const ctx = { settings: lf, profile, now: Date.now() };
-  const verdicts: [Element, Verdict][] = [];
+  const verdicts: [Element, Verdict, CardExtras?][] = [];
   for (const [host, id] of lastCards) {
     const card = parsedCards.get(id);
     if (!card || !host.isConnected) continue;
-    verdicts.push([host, evaluate({ card, historyState: history[id]?.state }, { ...ctx, isDuplicate: isDuplicate(card) })]);
+    const data = jobData(id);
+    // Cached LLM results count only while LLM scoring is on; the description regexes are the fallback.
+    const input = { card, details: data?.details, llm: lf.llm.enabled ? data?.llm : undefined, historyState: history[id]?.state };
+    verdicts.push([host, evaluate(input, { ...ctx, isDuplicate: isDuplicate(card) }), cardExtras(id, data)]);
   }
-  renderFilter({ settings: lf, verdicts, degraded: lastDegraded, onPatch: patchLf });
+  renderFilter({
+    settings: lf,
+    verdicts,
+    degraded: lastDegraded,
+    notice: lf.llm.enabled ? scoreNotice : undefined,
+    onPatch: patchLf,
+    onScore: (host) => {
+      const id = lastCards.get(host);
+      if (id) score(id);
+    },
+  });
 }
 
 function scan(): void {
@@ -269,6 +333,7 @@ function scan(): void {
   }
   record(updates);
   readCards(cards, url);
+  readOpenJob(url);
   runFilter();
 }
 
@@ -312,6 +377,7 @@ function applyState(): void {
 export async function initializeLinkedInJobs(): Promise<void> {
   if (window.top !== window || !isLinkedInHost(location.hostname)) return;
   [settings, history, lf, profile] = await Promise.all([getSettings(), getJobHistory(), getLfSettings(), getProfile()]);
+  if (lf.enabled) sweepJobData().catch(logError("clear expired job details"));
 
   document.addEventListener("click", onClick, true);
   onSettingsChanged((next) => {
@@ -339,4 +405,4 @@ export async function initializeLinkedInJobs(): Promise<void> {
 }
 
 /** Internals exposed for unit tests only. Not part of the content-script API. */
-export const __testing = { planScan, readBadge, clickedJobId, detectAppliedJob, highlightCss };
+export const __testing = { planScan, readBadge, clickedJobId, detectAppliedJob, highlightCss, titleAndCompany };

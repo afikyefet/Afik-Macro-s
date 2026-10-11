@@ -7,6 +7,7 @@
 import {
   getLfSettings,
   getProfile,
+  LF_LLM_CACHE_PREFIX,
   LF_LLM_KEY,
   LF_MESSAGES,
   yearsDev,
@@ -15,7 +16,6 @@ import {
   type ScoreJobResponse,
 } from "../../utils/linkedinFilter";
 
-export const LLM_CACHE_PREFIX = "lf:llm:";
 export const LLM_BUDGET_KEY = "lf:llmBudget";
 
 const API_URL = "https://api.anthropic.com/v1/messages";
@@ -247,7 +247,7 @@ async function score(req: ScoreJobRequest): Promise<ScoreJobResponse> {
     return { ok: false, error: "disabled", message: "LLM scoring is off. Turn it on in Snapkey settings." };
   }
 
-  const cacheKey = LLM_CACHE_PREFIX + req.jobId;
+  const cacheKey = LF_LLM_CACHE_PREFIX + req.jobId;
   // shortcut: expired entries are only overwritten, never swept; the daily budget bounds growth. Add a sweep if storage use matters.
   const cached = (await chrome.storage.local.get(cacheKey))[cacheKey] as CacheEntry | undefined;
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return { ok: true, result: cached.result, cached: true };

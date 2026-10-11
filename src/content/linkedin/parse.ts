@@ -154,6 +154,79 @@ export function collectCards(
   return { cards, fresh };
 }
 
+export interface DetailText {
+  jobId: string;
+  /** One line per paragraph, list item or <br>, bullets kept: section splitting needs the line breaks. */
+  descriptionText: string;
+  /** "28 applicants", "Over 100 applicants". */
+  applicantsText?: string;
+}
+
+const BLOCK_TAGS = /^(P|LI|DIV|BR|HR|H[1-6]|UL|OL|SECTION|ARTICLE|TR|BLOCKQUOTE)$/;
+const APPLICANTS = /\b(?:over\s+)?\d[\d,]*\+?\s+applicants?\b/i;
+
+/** Text of an element with one line per block element, whitespace collapsed inside each line. */
+export function blockText(el: Element): string {
+  let out = "";
+  const visit = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent;
+      return;
+    }
+    if (!(node instanceof Element) || node.matches(S.skipText)) return;
+    const block = BLOCK_TAGS.test(node.tagName);
+    if (block) out += "\n";
+    node.childNodes.forEach(visit);
+    if (block) out += "\n";
+  };
+  el.childNodes.forEach(visit);
+  return out
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** The description element of the open job and the job it belongs to, or null when that can't be told for sure. */
+function findDetail(root: ParentNode, url: URL): { jobId: string; container: Element } | null {
+  // New layout: the section's key names its job, so it can't be confused with the job the URL points at.
+  const section = root.querySelector(S.newLayoutDescription);
+  if (section) {
+    const jobId = section.getAttribute("componentkey")!.slice(S.newLayoutDescriptionPrefix.length);
+    return /^\d+$/.test(jobId) ? { jobId, container: section } : null;
+  }
+  const container = S.description.map((selector) => root.querySelector(selector)).find(Boolean);
+  if (!container) return null;
+  const viewId = jobIdFromHref(url.pathname);
+  if (viewId) return { jobId: viewId, container };
+  // The classic pane lags behind the URL while switching jobs: trust it only when its title links to the same job.
+  const current = url.searchParams.get("currentJobId");
+  const linked = jobIdFromHref(container.closest(S.detailPane)?.querySelector(S.jobLink)?.getAttribute("href"));
+  return current && linked === current ? { jobId: current, container } : null;
+}
+
+/** The detail column around a description: the largest ancestor that holds no job cards. */
+function paneOf(el: Element): Element {
+  let pane = el;
+  while (pane.parentElement && !pane.parentElement.querySelector(`${S.card}, ${S.newLayoutCard}`)) pane = pane.parentElement;
+  return pane;
+}
+
+/**
+ * The open job's description, once LinkedIn has rendered it; null before that, so the next scan tries again.
+ * `skip` saves re-reading the text of a job already read this session.
+ */
+export function readDetail(root: ParentNode, url: URL, skip?: (jobId: string) => boolean): DetailText | null {
+  const found = findDetail(root, url);
+  if (!found || skip?.(found.jobId)) return null;
+  const descriptionText = blockText(found.container);
+  if (!descriptionText) return null;
+  const applicantsText = textLines(paneOf(found.container))
+    .map((line) => line.match(APPLICANTS)?.[0])
+    .find(Boolean);
+  return { jobId: found.jobId, descriptionText, ...(applicantsText && { applicantsText }) };
+}
+
 export const HEALTH_FIELDS = ["title", "company", "location"] as const;
 export type HealthField = (typeof HEALTH_FIELDS)[number];
 

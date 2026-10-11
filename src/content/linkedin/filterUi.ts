@@ -16,12 +16,23 @@ const BAR_ATTR = "data-lf-bar";
 const PEEK_ATTR = "data-lf-peek";
 const STYLE_ID = "lf-style";
 
+/** LLM state shown on a card besides its verdict. */
+export interface CardExtras {
+  /** The LLM's one-line verdict, shown with the reasons. */
+  note?: string;
+  /** "ready" offers a Score control; an error offers it again as a retry. */
+  llm?: "ready" | "pending" | { error: string };
+}
+
 export interface FilterView {
   settings: LfSettings;
   /** Card host → verdict, for the cards on the page now. */
-  verdicts: [Element, Verdict][];
+  verdicts: [Element, Verdict, CardExtras?][];
   degraded: HealthField[];
+  /** Shown in the bar, e.g. why LLM scoring failed. */
+  notice?: string;
   onPatch: (patch: Partial<LfSettings>) => void;
+  onScore?: (host: Element) => void;
 }
 
 const PAGE_CSS = `
@@ -62,7 +73,11 @@ ${tokensCss(":host")}
 .why ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 3px; }
 .why li { display: flex; gap: 6px; align-items: baseline; unicode-bidi: isolate; }
 .why li::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--c); transform: translateY(-1px); }
-.why .kind { color: var(--sk-text-muted); }`;
+.why .kind { color: var(--sk-text-muted); }
+.why p { margin: 6px 0 0; unicode-bidi: isolate; }
+.why .err { color: var(--sk-danger); }
+button.chip { font: inherit; cursor: pointer; }
+button.chip:hover { border-color: var(--sk-accent); }`;
 
 const BAR_CSS = `
 ${tokensCss(":host")}
@@ -137,19 +152,28 @@ function syncStyle(): void {
   (document.head ?? document.documentElement).appendChild(style);
 }
 
-function badgeHtml(verdict: Verdict): string {
+function llmChip(llm: CardExtras["llm"]): string {
+  if (llm === "ready") return `<button type="button" class="chip info" data-action="score">Score</button>`;
+  if (llm === "pending") return `<span class="chip info">Scoring…</span>`;
+  return llm ? `<button type="button" class="chip warn" data-action="score">Retry score</button>` : "";
+}
+
+function badgeHtml(verdict: Verdict, extras: CardExtras = {}): string {
   const chips = verdict.reasons.slice(0, MAX_CHIPS).map((r) => `<span class="chip ${r.severity}" dir="auto">${escapeHtml(r.label)}</span>`);
   if (verdict.reasons.length > MAX_CHIPS) chips.push(`<span class="chip more">+${verdict.reasons.length - MAX_CHIPS}</span>`);
   if (verdict.score !== undefined) chips.unshift(`<span class="chip score">${Math.round(verdict.score)}</span>`);
+  chips.push(llmChip(extras.llm));
   const title =
     verdict.action === "hide" ? "Hidden by Snapkey" : verdict.action === "dim" ? "Dimmed by Snapkey" : "Snapkey";
   const items = verdict.reasons
     .map((r) => `<li class="${r.severity}"><span class="kind">${SEVERITY_WORD[r.severity]}</span><span dir="auto">${escapeHtml(r.label)}</span></li>`)
     .join("");
-  return `${chips.join("")}<div class="why" role="tooltip"><div class="why-title">${title}</div><ul>${items}</ul></div>`;
+  const note = extras.note ? `<p dir="auto">${escapeHtml(extras.note)}</p>` : "";
+  const error = typeof extras.llm === "object" ? `<p class="err">${escapeHtml(extras.llm.error)}</p>` : "";
+  return `${chips.join("")}<div class="why" role="tooltip"><div class="why-title">${title}</div><ul>${items}</ul>${note}${error}</div>`;
 }
 
-function createBadge(): Badge {
+function createBadge(host: Element): Badge {
   const el = document.createElement("span");
   el.setAttribute(LF_BADGE_ATTR, "");
   // Inline so LinkedIn's stylesheets can't move it; inline-end follows the page direction (RTL-safe).
@@ -161,36 +185,39 @@ function createBadge(): Badge {
   box.addEventListener("click", (event) => {
     event.stopPropagation();
     event.preventDefault();
-    box.classList.toggle("open");
+    if ((event.target as Element).closest('[data-action="score"]')) current?.onScore?.(host);
+    else box.classList.toggle("open");
   });
   box.addEventListener("keydown", (event) => {
     const { key } = event as KeyboardEvent;
     if (key !== "Enter" && key !== " ") return;
     event.stopPropagation();
+    // The Score button turns Enter / Space into its own click.
+    if ((event.target as Element).closest("[data-action]")) return;
     event.preventDefault();
     box.classList.toggle("open");
   });
   return { el, root, sig: "" };
 }
 
-function paintCard(host: Element, verdict: Verdict): void {
-  if (verdict.action === "show" && verdict.reasons.length === 0 && verdict.score === undefined) {
+function paintCard(host: Element, verdict: Verdict, extras: CardExtras = {}): void {
+  if (verdict.action === "show" && verdict.reasons.length === 0 && verdict.score === undefined && !extras.llm && !extras.note) {
     unpaintCard(host);
     return;
   }
   if (host.getAttribute(LF_ATTR) !== verdict.action) host.setAttribute(LF_ATTR, verdict.action);
   let badge = badges.get(host);
   if (!badge) {
-    badge = createBadge();
+    badge = createBadge(host);
     badges.set(host, badge);
   }
   // LinkedIn re-renders cards and can drop the badge; it is re-attached on the next pass.
   if (badge.el.parentElement !== host) host.appendChild(badge.el);
-  const sig = JSON.stringify([verdict.action, verdict.score, verdict.reasons]);
+  const sig = JSON.stringify([verdict.action, verdict.score, verdict.reasons, extras]);
   if (badge.sig === sig) return;
   badge.sig = sig;
   const box = badge.root.querySelector(".badge")!;
-  box.innerHTML = badgeHtml(verdict);
+  box.innerHTML = badgeHtml(verdict, extras);
   box.setAttribute("aria-label", `Snapkey: ${verdict.reasons.map((r) => r.label).join(", ") || "no flags"}`);
 }
 
@@ -200,16 +227,17 @@ function unpaintCard(host: Element): void {
 }
 
 function barHtml(view: FilterView, filtered: number, hidden: number): string {
-  const { settings, degraded } = view;
+  const { settings, degraded, notice } = view;
   const peek = document.documentElement.hasAttribute(PEEK_ATTR);
   const noun = settings.mode === "hide" ? "hidden" : "dimmed";
   const health = degraded.length
     ? `<div class="health" role="status">LinkedIn layout changed, the filter may be degraded (${escapeHtml(degraded.join(", "))} not found).</div>`
     : "";
+  const noticeHtml = notice ? `<div class="health" role="status">${escapeHtml(notice)}</div>` : "";
 
   if (!expanded) {
     return `<div class="bar collapsed"><button class="pill" data-action="expand" aria-expanded="false" title="Snapkey job filter">
-      <span class="mark">S</span><span>${filtered} ${noun}</span>${degraded.length ? '<span class="warn-dot" aria-label="Layout warning"></span>' : ""}
+      <span class="mark">S</span><span>${filtered} ${noun}</span>${degraded.length || notice ? '<span class="warn-dot" aria-label="Warning"></span>' : ""}
     </button></div>`;
   }
 
@@ -224,7 +252,7 @@ function barHtml(view: FilterView, filtered: number, hidden: number): string {
     <div class="head"><span class="mark">S</span><span class="title">Job filter</span>
       <span class="count">${filtered} ${noun}</span>
       <button class="icon" data-action="collapse" aria-label="Collapse" aria-expanded="true">–</button></div>
-    ${health}
+    ${health}${noticeHtml}
     <div class="row"><span class="label">Filtered jobs are</span>
       <button data-action="mode:dim" aria-pressed="${settings.mode === "dim"}">Dimmed</button>
       <button data-action="mode:hide" aria-pressed="${settings.mode === "hide"}">Hidden</button>
@@ -284,9 +312,9 @@ export function renderFilter(view: FilterView): void {
   current = view;
   syncStyle();
   const painted = new Set<Element>();
-  for (const [host, verdict] of view.verdicts) {
+  for (const [host, verdict, extras] of view.verdicts) {
     painted.add(host);
-    paintCard(host, verdict);
+    paintCard(host, verdict, extras);
   }
   // Cards that left the verdict list (filter page changed, card re-keyed) lose their marks.
   document.querySelectorAll(`[${LF_ATTR}]`).forEach((host) => painted.has(host) || unpaintCard(host));

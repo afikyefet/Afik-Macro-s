@@ -4,6 +4,7 @@
  */
 
 import type { JobState } from "../../utils/jobHistory";
+import { yearsDev } from "../../utils/linkedinFilter";
 import type {
   JobDetails,
   LfSettings,
@@ -15,6 +16,7 @@ import type {
   Workplace,
 } from "../../utils/linkedinFilter";
 import type { JobCard } from "./parse";
+import { matchStack } from "./stack";
 
 export interface RuleInput {
   card: JobCard;
@@ -36,6 +38,8 @@ export type RuleResult = Omit<Reason, "ruleId">;
 export type Rule = (input: RuleInput, ctx: RuleContext) => RuleResult | null;
 
 const block = (label: string): RuleResult => ({ label, severity: "block" });
+const warn = (label: string): RuleResult => ({ label, severity: "warn" });
+const info = (label: string): RuleResult => ({ label, severity: "info" });
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -75,9 +79,39 @@ export function postedDays(text: string | undefined): number | null {
 
 const WORKPLACE_LABEL: Record<Workplace, string> = { onsite: "On-site", hybrid: "Hybrid", remote: "Remote" };
 
+/** The LLM wins over the description regexes for years, seniority and score; the regexes are the fallback. */
+const minYears = ({ details, llm }: RuleInput): number | null => (llm ? llm.min_years_overall : details?.yoe.min ?? null);
+
+const yearsLabel = (years: number) => `${years}+ yrs`;
+
+/** Profile skills in the stack dictionary's spelling, so both sides of the comparison match. */
+const profileSkills = new WeakMap<Profile, Set<string>>();
+function knownStack(profile: Profile): Set<string> {
+  let skills = profileSkills.get(profile);
+  if (!skills) {
+    // Joined as a list: short ambiguous names (Go, Express, Liquid) only match in list context.
+    skills = new Set(matchStack([...profile.stackStrong, ...profile.stackSome].join(", ")));
+    profileSkills.set(profile, skills);
+  }
+  return skills;
+}
+
+/** Weighted coverage of the listing's stack: must-haves count twice, nice-to-haves once. Null with nothing to compare. */
+export function stackCoverage(details: JobDetails, profile: Profile): { score: number; missing: string[] } | null {
+  const total = details.mustHave.length * 2 + details.niceToHave.length;
+  if (total === 0) return null;
+  const known = knownStack(profile);
+  const missing = details.mustHave.filter((tech) => !known.has(tech));
+  const covered = (details.mustHave.length - missing.length) * 2 + details.niceToHave.filter((tech) => known.has(tech)).length;
+  return { score: Math.round((covered / total) * 100), missing };
+}
+
+const STACK_MATCH_SCORE = 80;
+const WEB_LANGUAGES = ["TypeScript", "JavaScript"];
+
 /**
- * Rules by id. The engine runs those whose `settings.rules[id]` is on.
- * Description and tracker rules (DETAIL_RULE_IDS, appliedCompany) slot in here as more entries.
+ * Rules by id. The engine runs those whose `settings.rules[id]` is on; description rules return null until the
+ * job's details are known. The tracker rule (appliedCompany) slots in here as one more entry.
  */
 export const RULES: Partial<Record<RuleId, Rule>> = {
   titleExclude: ({ card }, { settings }) => {
@@ -111,7 +145,40 @@ export const RULES: Partial<Record<RuleId, Rule>> = {
     return days !== null && days > settings.maxAgeDays ? block(`${days}d old`) : null;
   },
   hideReposted: ({ card }) => (card.reposted ? block("Reposted") : null),
-  dedupe: (_, { isDuplicate }) => (isDuplicate ? { label: "Duplicate", severity: "warn" } : null),
+  dedupe: (_, { isDuplicate }) => (isDuplicate ? warn("Duplicate") : null),
+
+  maxYoe: (input, { profile }) => {
+    const years = minYears(input);
+    return years !== null && years > profile.maxYearsAcceptable ? block(yearsLabel(years)) : null;
+  },
+  // Also the plain "N+ yrs" chip on jobs within reach; stays quiet when maxYoe already blocks on the same number.
+  warnYoe: (input, { settings, profile, now }) => {
+    const years = minYears(input);
+    if (years === null || years <= 0) return null;
+    if (settings.rules.maxYoe && years > profile.maxYearsAcceptable) return null;
+    return years > yearsDev(profile, now) ? warn(yearsLabel(years)) : info(yearsLabel(years));
+  },
+  primaryLanguageBlock: ({ details }, { profile }) => {
+    const languages = details?.primaryLanguages ?? [];
+    if (languages.length === 0 || details!.mustHave.some((tech) => WEB_LANGUAGES.includes(tech))) return null;
+    const blocked = new Set(profile.blockedPrimaryLanguages.map((l) => l.toLowerCase()));
+    return languages.every((l) => blocked.has(l.toLowerCase())) ? block(`${languages.join("/")} role`) : null;
+  },
+  bodySeniority: ({ details, llm }) => {
+    if (llm) return llm.seniority === "senior" || llm.seniority === "lead" ? warn(`${llm.seniority === "lead" ? "Lead" : "Senior"} level`) : null;
+    return details?.signals.seniorityBody.length ? warn("Senior duties") : null;
+  },
+  hebrewRequired: ({ details, llm }) => ((llm ? llm.hebrew_required : details?.signals.hebrewRequired) ? info("Hebrew") : null),
+  clearance: ({ details }) => (details?.signals.clearance ? warn("Clearance") : null),
+  eliteUnit: ({ details }) => (details?.signals.eliteUnit ? warn("Elite unit") : null),
+  degreeRequired: ({ details }) => (details?.signals.degreeRequired === "required" ? warn("Degree required") : null),
+  agency: ({ details, llm }) => (details?.signals.agency || llm?.company_type === "agency" ? warn("Agency") : null),
+  stackScore: ({ details }, { profile }) => {
+    const coverage = details && stackCoverage(details, profile);
+    if (!coverage) return null;
+    if (coverage.missing.length) return warn(`Missing ${coverage.missing.join(", ")}`);
+    return coverage.score >= STACK_MATCH_SCORE ? { label: "Stack match", severity: "boost" } : null;
+  },
 };
 
 /** Runs every enabled rule. Any block → the global mode (dim or hide); otherwise any boost → highlight. */
@@ -127,5 +194,11 @@ export function evaluate(input: RuleInput, ctx: RuleContext): Verdict {
     : reasons.some((r) => r.severity === "boost")
       ? "highlight"
       : "show";
-  return { action, reasons };
+  // The LLM's score whenever there is one (it is its own opt-in); otherwise the stack coverage when that rule is on.
+  const score = input.llm
+    ? input.llm.match_score
+    : ctx.settings.rules.stackScore && input.details
+      ? stackCoverage(input.details, ctx.profile)?.score
+      : undefined;
+  return { action, reasons, ...(score !== undefined && { score }) };
 }

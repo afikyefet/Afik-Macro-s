@@ -30,17 +30,13 @@ export const SELECTORS = {
 
   detailPane: ".scaffold-layout__detail, .jobs-search__job-details",
   /**
-   * Job description of the open job; both layouts render it lazily, after the rest of the pane.
-   * New layout: one <p> per paragraph, then "Requirements added by the job poster" as "• …" lines.
+   * Job description of the open job; both layouts render it lazily, seconds after the rest of the pane.
+   * New layout: the whole section, so the "Requirements added by the job poster" "• …" lines after the text come too.
    */
-  description: [
-    '[componentkey^="JobDetails_AboutTheJob_"] [data-testid="expandable-text-box"]',
-    '[componentkey^="JobDetails_AboutTheJob_"]',
-    "#job-details",
-    ".jobs-description__container",
-  ],
-  /** New layout: the description container's key ends with the job id it shows. */
+  newLayoutDescription: '[componentkey^="JobDetails_AboutTheJob_"]',
+  /** New layout: the description section's key ends with the job id it shows. */
   newLayoutDescriptionPrefix: "JobDetails_AboutTheJob_",
+  description: ["#job-details", ".jobs-description__container"],
   /** Success banner that replaces the Apply button once you've applied. */
   appliedBanner: ".jobs-s-apply .artdeco-inline-feedback--success",
 } as const;

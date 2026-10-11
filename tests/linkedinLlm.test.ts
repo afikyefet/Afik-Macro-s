@@ -4,7 +4,6 @@ import {
   handleScoreJob,
   isScoreJobRequest,
   LLM_BUDGET_KEY,
-  LLM_CACHE_PREFIX,
   parseResult,
   prepareDescription,
   SYSTEM_PROMPT,
@@ -12,6 +11,7 @@ import {
 } from "../src/entries/background/llm";
 import {
   DEFAULT_LF_SETTINGS,
+  LF_LLM_CACHE_PREFIX,
   LF_LLM_KEY,
   LF_MESSAGES,
   LF_SETTINGS_KEY,
@@ -122,17 +122,17 @@ describe("handleScoreJob", () => {
     expect(body.messages[0].content).toContain('"yearsDev"');
     expect(JSON.stringify(body.messages)).not.toContain(KEY);
 
-    expect(store[LLM_CACHE_PREFIX + "111"]).toMatchObject({ result: RESULT });
+    expect(store[LF_LLM_CACHE_PREFIX + "111"]).toMatchObject({ result: RESULT });
     expect(store[LLM_BUDGET_KEY]).toEqual({ day: todayKey(), count: 1 });
   });
 
   it("answers from the cache without calling the API, until the entry is 14 days old", async () => {
     enable();
-    store[LLM_CACHE_PREFIX + "111"] = { result: RESULT, at: Date.now() - 13 * 86_400_000 };
+    store[LF_LLM_CACHE_PREFIX + "111"] = { result: RESULT, at: Date.now() - 13 * 86_400_000 };
     expect(await handleScoreJob(request())).toEqual({ ok: true, result: RESULT, cached: true });
     expect(fetchMock).not.toHaveBeenCalled();
 
-    store[LLM_CACHE_PREFIX + "111"] = { result: RESULT, at: Date.now() - 15 * 86_400_000 };
+    store[LF_LLM_CACHE_PREFIX + "111"] = { result: RESULT, at: Date.now() - 15 * 86_400_000 };
     fetchMock.mockResolvedValueOnce(toolReply({ ...RESULT, match_score: 50 }));
     expect(await handleScoreJob(request())).toMatchObject({ ok: true, cached: false, result: { match_score: 50 } });
   });
@@ -199,7 +199,7 @@ describe("handleScoreJob", () => {
 
     for (const id of ["1", "2", "3"]) {
       expect(await handleScoreJob(request(id))).toMatchObject({ ok: false, error: "failed" });
-      expect(store[LLM_CACHE_PREFIX + id]).toBeUndefined();
+      expect(store[LF_LLM_CACHE_PREFIX + id]).toBeUndefined();
     }
   });
 

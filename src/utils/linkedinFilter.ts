@@ -183,6 +183,8 @@ export const LF_SETTINGS_KEY = "lf:settings";
 export const LF_PROFILE_KEY = "lf:profile";
 /** Read only in the background service worker. The options page writes it; content scripts never touch it. */
 export const LF_LLM_KEY = "lf:llmKey";
+/** LLM scores by job id as { result, at }: written by the background, read by the content script's cache. */
+export const LF_LLM_CACHE_PREFIX = "lf:llm:";
 export const LF_SCHEMA_VERSION = 1;
 
 export const DEFAULT_PROFILE: Profile = {
