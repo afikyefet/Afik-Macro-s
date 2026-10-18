@@ -13,6 +13,7 @@ import type { HealthField } from "./parse";
 export const LF_ATTR = "data-lf";
 export const LF_BADGE_ATTR = "data-lf-badge";
 const BAR_ATTR = "data-lf-bar";
+const IMPORT_ATTR = "data-lf-import";
 /** On <html> while "show hidden" is on. */
 const PEEK_ATTR = "data-lf-peek";
 const STYLE_ID = "lf-style";
@@ -25,6 +26,8 @@ export interface CardExtras {
   llm?: "ready" | "pending" | { error: string };
   /** The job's status in Snapkey's tracker; the reasons panel always offers to set it. */
   status?: TrackerStatus;
+  /** Job title, shown when the card is collapsed to one line. */
+  title?: string;
 }
 
 export interface FilterView {
@@ -47,6 +50,8 @@ const PAGE_CSS = `
 html:not([${PEEK_ATTR}]) [${LF_ATTR}="hide"] { display: none !important; }
 html[${PEEK_ATTR}] [${LF_ATTR}="hide"] { opacity: 0.38; outline: 1px dashed rgba(127, 127, 127, 0.6); outline-offset: -1px; }
 [${LF_ATTR}="highlight"] { box-shadow: inset 0 0 0 2px #7c5cff; }
+[${LF_ATTR}="collapse"] > :not([${LF_BADGE_ATTR}]) { display: none !important; }
+[${LF_ATTR}="collapse"] > [${LF_BADGE_ATTR}] { position: static !important; display: block; width: 100%; min-width: 0; box-sizing: border-box; padding: 10px 12px; }
 [${LF_BADGE_ATTR}="quiet"] { opacity: 0; transition: opacity 120ms; }
 :hover > [${LF_BADGE_ATTR}="quiet"], [${LF_BADGE_ATTR}="quiet"]:focus-within { opacity: 1; }`;
 
@@ -54,26 +59,35 @@ const SEVERITY_WORD: Record<Reason["severity"], string> = { block: "Filtered", w
 
 const BADGE_CSS = `
 ${tokensCss(":host")}
-:host { all: initial; }
+:host { all: initial; color: inherit; }
 * { box-sizing: border-box; }
-.badge { position: relative; display: flex; gap: 4px; align-items: center; font: 600 11px/1.2 var(--sk-font); color: var(--sk-text); }
+.badge { position: relative; display: flex; gap: 4px; align-items: center; min-width: 0; font: 600 11px/1.2 var(--sk-font); }
+.badge.row { gap: 6px; }
+.badge.row .chip { flex: 0 1 auto; }
+.chip.score, .chip.more, .chip.chev { flex: none; }
 .badge:focus-visible { outline: 2px solid var(--sk-accent); outline-offset: 2px; border-radius: var(--sk-radius-pill); }
 .chip {
   display: inline-flex; align-items: center; gap: 4px;
   max-width: 130px; padding: 3px 7px;
-  border: 1px solid var(--sk-border-strong); border-radius: var(--sk-radius-pill);
-  background: var(--sk-surface); color: var(--sk-text);
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: var(--sk-radius-pill);
+  background: color-mix(in srgb, currentColor 7%, transparent);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: isolate;
 }
-.chip::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--c, var(--sk-text-muted)); }
+.chip::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--c, currentColor); opacity: var(--dot, 1); }
+.chip.more { --dot: 0.5; }
 .block { --c: var(--sk-danger); } .warn { --c: var(--sk-warning); } .boost { --c: var(--sk-success); } .info { --c: var(--sk-accent); }
 .chip.score { background: var(--sk-gradient); color: var(--sk-accent-text); border-color: transparent; }
-.chip.score::before, .chip.more::before { display: none; }
+.chip.score::before, .chip.more::before, .chip.chev::before { display: none; }
+.name { flex: 1 1 auto; min-width: 40%; font: 600 14px/1.25 var(--sk-font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: isolate; }
+.chip.chev { width: 28px; height: 28px; padding: 0; justify-content: center; border-color: transparent; border-radius: 50%; background: transparent; opacity: 0.75; }
+button.chip.chev:hover { border-color: transparent; background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1; }
+.chip.chev svg { width: 16px; height: 16px; transition: transform 120ms; }
+.chip.chev[aria-expanded="true"] svg { transform: rotate(180deg); }
 .why {
   display: none; position: absolute; bottom: calc(100% + 6px); inset-inline-end: 0; z-index: 1;
   width: max-content; max-width: 280px; padding: 8px 10px;
   border: 1px solid var(--sk-border-strong); border-radius: var(--sk-radius-md);
-  background: var(--sk-surface); box-shadow: var(--sk-shadow); font-weight: 400; white-space: normal;
+  background: var(--sk-surface); color: var(--sk-text); box-shadow: var(--sk-shadow); font-weight: 400; white-space: normal;
 }
 .badge:hover .why, .badge:focus .why, .badge.open .why { display: block; }
 .why-title { font-weight: 700; margin-bottom: 4px; }
@@ -123,6 +137,7 @@ button[aria-pressed="true"] { background: var(--sk-accent-soft); color: var(--sk
 button.pill { display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border: none; color: var(--sk-text); font-size: 13px; }
 button.icon { padding: 4px 8px; border: none; font-weight: 400; }
 button.off { color: var(--sk-danger); border-color: transparent; }
+button:disabled { cursor: default; }
 .foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .hint { color: var(--sk-text-muted); font-size: 11px; }`;
 
@@ -150,6 +165,8 @@ interface Badge {
 }
 
 const badges = new WeakMap<Element, Badge>();
+/** Collapsed cards the user opened with the chevron; LinkedIn re-rendering a card collapses it again. */
+const expandedCards = new WeakSet<Element>();
 let barHost: HTMLElement | null = null;
 let barRoot: ShadowRoot | null = null;
 let barSig = "";
@@ -178,15 +195,24 @@ function statusHtml(status: TrackerStatus | undefined): string {
   return `<div class="status" role="group" aria-label="Track this job">${buttons.join("")}</div>`;
 }
 
-function badgeHtml(verdict: Verdict, extras: CardExtras = {}): string {
-  const chips = verdict.reasons.slice(0, MAX_CHIPS).map((r) => `<span class="chip ${r.severity}" dir="auto">${escapeHtml(r.label)}</span>`);
-  if (verdict.reasons.length > MAX_CHIPS) chips.push(`<span class="chip more">+${verdict.reasons.length - MAX_CHIPS}</span>`);
+const CHEVRON = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
+
+/** `collapsed`: null on cards that aren't collapsible, else whether the card is shut right now. */
+function badgeHtml(verdict: Verdict, extras: CardExtras = {}, collapsed: boolean | null = null): string {
+  const max = collapsed ? 2 : MAX_CHIPS;
+  const chips = verdict.reasons.slice(0, max).map((r) => `<span class="chip ${r.severity}" dir="auto">${escapeHtml(r.label)}</span>`);
+  if (verdict.reasons.length > max) chips.push(`<span class="chip more">+${verdict.reasons.length - max}</span>`);
   if (verdict.score !== undefined) chips.unshift(`<span class="chip score">${Math.round(verdict.score)}</span>`);
   if (extras.status) chips.unshift(`<span class="chip boost">${STATUS_LABEL[extras.status]}</span>`);
   chips.push(llmChip(extras.llm));
   if (!chips.some(Boolean)) chips.push(`<span class="chip more">Track</span>`);
+  if (collapsed !== null) {
+    if (collapsed) chips.unshift(`<span class="name" dir="auto">${escapeHtml(extras.title ?? "")}</span>`);
+    const label = collapsed ? "Show job" : "Collapse job";
+    chips.push(`<button type="button" class="chip chev" data-action="toggle" aria-expanded="${!collapsed}" aria-label="${label}" title="${label}">${CHEVRON}</button>`);
+  }
   const title =
-    verdict.action === "hide" ? "Hidden by Snapkey" : verdict.action === "dim" ? "Dimmed by Snapkey" : "Snapkey";
+    verdict.action === "hide" ? "Hidden by Snapkey" : verdict.action === "dim" ? "Dimmed by Snapkey" : verdict.action === "collapse" ? "Collapsed by Snapkey" : "Snapkey";
   const items = verdict.reasons
     .map((r) => `<li class="${r.severity}"><span class="kind">${SEVERITY_WORD[r.severity]}</span><span dir="auto">${escapeHtml(r.label)}</span></li>`)
     .join("");
@@ -210,7 +236,11 @@ function createBadge(host: Element): Badge {
     const action = (event.target as Element).closest<HTMLElement>("[data-action]")?.dataset.action;
     if (action === "score") current?.onScore?.(host);
     else if (action?.startsWith("status:")) current?.onStatus?.(host, action === "status:none" ? null : (action.slice(7) as TrackerStatus));
-    else box.classList.toggle("open");
+    else if (action === "toggle") {
+      if (!expandedCards.delete(host)) expandedCards.add(host);
+      const entry = current?.verdicts.find(([h]) => h === host);
+      if (entry) paintCard(...entry);
+    } else box.classList.toggle("open");
   });
   box.addEventListener("keydown", (event) => {
     const { key } = event as KeyboardEvent;
@@ -232,7 +262,11 @@ function paintCard(host: Element, verdict: Verdict, extras: CardExtras = {}): vo
     unpaintCard(host);
     return;
   }
-  if (host.getAttribute(LF_ATTR) !== verdict.action) host.setAttribute(LF_ATTR, verdict.action);
+  // A card without a parsed title has nothing to collapse to; it dims instead.
+  const collapsible = verdict.action === "collapse" && !!extras.title;
+  const collapsed = collapsible ? !expandedCards.has(host) : null;
+  const attr = collapsible ? (collapsed ? "collapse" : "show") : verdict.action === "collapse" ? "dim" : verdict.action;
+  if (host.getAttribute(LF_ATTR) !== attr) host.setAttribute(LF_ATTR, attr);
   let badge = badges.get(host);
   if (!badge) {
     badge = createBadge(host);
@@ -242,11 +276,12 @@ function paintCard(host: Element, verdict: Verdict, extras: CardExtras = {}): vo
   if (badge.el.parentElement !== host) host.appendChild(badge.el);
   const mode = quiet ? "quiet" : "";
   if (badge.el.getAttribute(LF_BADGE_ATTR) !== mode) badge.el.setAttribute(LF_BADGE_ATTR, mode);
-  const sig = JSON.stringify([verdict.action, verdict.score, verdict.reasons, extras]);
+  const sig = JSON.stringify([verdict.action, verdict.score, verdict.reasons, extras, collapsed]);
   if (badge.sig === sig) return;
   badge.sig = sig;
   const box = badge.root.querySelector(".badge")!;
-  box.innerHTML = badgeHtml(verdict, extras);
+  box.innerHTML = badgeHtml(verdict, extras, collapsed);
+  box.classList.toggle("row", collapsed === true);
   box.setAttribute("aria-label", `Snapkey: ${verdict.reasons.map((r) => r.label).join(", ") || "no flags"}`);
 }
 
@@ -258,7 +293,7 @@ function unpaintCard(host: Element): void {
 function barHtml(view: FilterView, filtered: number, hidden: number): string {
   const { settings, degraded, notice } = view;
   const peek = document.documentElement.hasAttribute(PEEK_ATTR);
-  const noun = settings.mode === "hide" ? "hidden" : "dimmed";
+  const noun = { dim: "dimmed", hide: "hidden", collapse: "collapsed" }[settings.mode];
   const health = degraded.length
     ? `<div class="health" role="status">LinkedIn layout changed, the filter may be degraded (${escapeHtml(degraded.join(", "))} not found).</div>`
     : "";
@@ -285,6 +320,7 @@ function barHtml(view: FilterView, filtered: number, hidden: number): string {
     <div class="row"><span class="label">Filtered jobs are</span>
       <button data-action="mode:dim" aria-pressed="${settings.mode === "dim"}">Dimmed</button>
       <button data-action="mode:hide" aria-pressed="${settings.mode === "hide"}">Hidden</button>
+      <button data-action="mode:collapse" aria-pressed="${settings.mode === "collapse"}">Collapsed</button>
       ${peekButton}</div>
     <div class="toggles" aria-label="Filter">${toggles}</div>
     <div class="foot"><span class="hint">More rules in Snapkey settings</span>
@@ -326,7 +362,7 @@ function renderBar(view: FilterView): void {
   }
   const actions = view.verdicts.map(([, v]) => v.action);
   const hidden = actions.filter((a) => a === "hide").length;
-  const filtered = hidden + actions.filter((a) => a === "dim").length;
+  const filtered = hidden + actions.filter((a) => a === "dim" || a === "collapse").length;
   const html = barHtml(view, filtered, hidden);
   if (html === barSig) return;
   barSig = html;
@@ -334,6 +370,45 @@ function renderBar(view: FilterView): void {
   const focused = (barRoot.activeElement as HTMLElement | null)?.dataset.action;
   barRoot.querySelector(".host")!.innerHTML = html;
   if (focused) barRoot.querySelector<HTMLElement>(`[data-action="${focused}"]`)?.focus();
+}
+
+export interface ImportView {
+  running: boolean;
+  /** Jobs seen so far (all of them once done). */
+  seen: number;
+  done: boolean;
+  onImport: () => void;
+}
+
+let importHost: HTMLElement | null = null;
+let importRoot: ShadowRoot | null = null;
+let importSig = "";
+
+/** One pill on LinkedIn's applied-jobs list that imports every page into the tracker; null removes it. */
+export function renderImport(view: ImportView | null): void {
+  if (!view) {
+    importHost?.remove();
+    importHost = importRoot = null;
+    importSig = "";
+    return;
+  }
+  if (!importRoot || !importHost?.isConnected) {
+    importHost = document.createElement("div");
+    importHost.setAttribute(IMPORT_ATTR, "");
+    importRoot = importHost.attachShadow({ mode: "closed" });
+    importRoot.innerHTML = `<style>${BAR_CSS}</style><div class="host" dir="ltr"></div>`;
+    importRoot.addEventListener("click", (event) => {
+      if ((event.target as Element | null)?.closest("[data-action='import']")) view.onImport();
+    });
+    document.documentElement.appendChild(importHost);
+    importSig = "";
+  }
+  const label = view.running ? `Importing… ${view.seen} jobs` : view.done ? `Imported ${view.seen} applied jobs` : "Import all applied jobs";
+  const html = `<div class="bar collapsed"><button class="pill" data-action="import" ${view.running ? "disabled" : ""} title="Snapkey: add every page of this list to the job tracker">
+    <span class="mark">S</span><span>${label}</span></button></div>`;
+  if (html === importSig) return;
+  importSig = html;
+  importRoot.querySelector(".host")!.innerHTML = html;
 }
 
 /** Paints every card's verdict and the filter bar. Cheap to call on every scan: unchanged cards cost a compare. */
@@ -367,8 +442,10 @@ export function clearFilter(): void {
 export const __testing = {
   badgeRoot: (host: Element) => badges.get(host)?.root ?? null,
   barRoot: () => barRoot,
+  importRoot: () => importRoot,
   reset: () => {
     clearFilter();
+    renderImport(null);
     expanded = false;
   },
 };

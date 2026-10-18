@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { __testing, clearFilter, LF_ATTR, LF_BADGE_ATTR, renderFilter, type CardExtras, type FilterView } from "../src/content/linkedin/filterUi";
-import { DEFAULT_LF_SETTINGS, type LfSettings, type Verdict } from "../src/utils/linkedinFilter";
+import {
+  __testing,
+  clearFilter,
+  LF_ATTR,
+  LF_BADGE_ATTR,
+  renderFilter,
+  renderImport,
+  type CardExtras,
+  type FilterView,
+} from "../src/content/linkedin/filterUi";
+import { DEFAULT_LF_SETTINGS, type LfSettings, type Reason, type Verdict } from "../src/utils/linkedinFilter";
 
 const PAGE = `<ul class="list">
   <li data-occludable-job-id="1"><div>Job 1</div></li>
@@ -38,6 +47,29 @@ afterEach(() => {
   __testing.reset();
 });
 
+describe("renderImport", () => {
+  const text = () => __testing.importRoot()?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+  const button = () => __testing.importRoot()!.querySelector<HTMLButtonElement>("[data-action='import']")!;
+
+  it("offers the import, reports progress, and goes away with null", () => {
+    const onImport = vi.fn();
+    renderImport({ running: false, seen: 0, done: false, onImport });
+    expect(text()).toContain("Import all applied jobs");
+    button().click();
+    expect(onImport).toHaveBeenCalledTimes(1);
+
+    renderImport({ running: true, seen: 40, done: false, onImport });
+    expect(text()).toContain("Importing… 40 jobs");
+    expect(button().disabled).toBe(true);
+
+    renderImport({ running: false, seen: 237, done: true, onImport });
+    expect(text()).toContain("Imported 237 applied jobs");
+
+    renderImport(null);
+    expect(document.querySelector("[data-lf-import]")).toBeNull();
+  });
+});
+
 describe("renderFilter", () => {
   it("marks blocked cards, badges them and counts them in the bar", () => {
     renderFilter(view([["1", dim()], ["2", show], ["3", dim("Promoted")]]));
@@ -56,6 +88,41 @@ describe("renderFilter", () => {
     renderFilter(view([["1", hide()], ["2", show]], {}, { mode: "hide" }));
     expect(li("1").getAttribute(LF_ATTR)).toBe("hide");
     expect(barText()).toContain("1 hidden");
+  });
+
+  it("collapses a card to its title in collapse mode, and the chevron opens and shuts it", () => {
+    const reasons: Reason[] = ["Applied", "Senior title", "Promoted"].map((label) => ({ ruleId: "hideApplied", label, severity: "block" }));
+    const collapse: Verdict = { action: "collapse", reasons };
+    const verdicts: FilterView["verdicts"] = [[li("1"), collapse, { title: "Full Stack Engineer" }], [li("2"), collapse, {}]];
+    renderFilter(view([], { verdicts }, { mode: "collapse" }));
+
+    expect(li("1").getAttribute(LF_ATTR)).toBe("collapse");
+    expect(badgeText("1")).toContain("Full Stack Engineer");
+    // A shut card is one row: fewer reason chips so the title and chevron always fit.
+    const badge = () => __testing.badgeRoot(li("1"))!.querySelector(".badge")!;
+    expect(badge().classList.contains("row")).toBe(true);
+    expect(Array.from(badge().querySelectorAll(".badge > .chip")).map((c) => c.textContent)).toEqual(["Applied", "Senior title", "+1", ""]);
+    expect(barText()).toContain("2 collapsed");
+    // No parsed title: nothing to collapse to, so it dims.
+    expect(li("2").getAttribute(LF_ATTR)).toBe("dim");
+
+    const chevron = () => __testing.badgeRoot(li("1"))!.querySelector<HTMLElement>('[data-action="toggle"]')!;
+    const cardClick = vi.fn();
+    li("1").addEventListener("click", cardClick);
+    chevron().click();
+    expect(li("1").getAttribute(LF_ATTR)).toBe("show");
+    expect(chevron().getAttribute("aria-expanded")).toBe("true");
+    expect(badge().classList.contains("row")).toBe(false);
+    expect(badgeText("1")).toContain("Promoted");
+    expect(badgeText("1")).not.toContain("Full Stack Engineer");
+    chevron().click();
+    expect(li("1").getAttribute(LF_ATTR)).toBe("collapse");
+    expect(cardClick).not.toHaveBeenCalled();
+
+    // The next render keeps the card's open/shut state.
+    chevron().click();
+    renderFilter(view([], { verdicts }, { mode: "collapse" }));
+    expect(li("1").getAttribute(LF_ATTR)).toBe("show");
   });
 
   it("badges cards with only warnings without dimming them", () => {
