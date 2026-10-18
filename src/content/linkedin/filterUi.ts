@@ -51,7 +51,8 @@ html:not([${PEEK_ATTR}]) [${LF_ATTR}="hide"] { display: none !important; }
 html[${PEEK_ATTR}] [${LF_ATTR}="hide"] { opacity: 0.38; outline: 1px dashed rgba(127, 127, 127, 0.6); outline-offset: -1px; }
 [${LF_ATTR}="highlight"] { box-shadow: inset 0 0 0 2px #7c5cff; }
 [${LF_ATTR}="collapse"] > :not([${LF_BADGE_ATTR}]) { display: none !important; }
-[${LF_ATTR}="collapse"] > [${LF_BADGE_ATTR}] { position: static !important; display: block; width: 100%; min-width: 0; box-sizing: border-box; padding: 10px 12px; }
+/* contain: inline-size keeps the nowrap chips out of the list column's min-content width; without it a narrow window grows the column and scrolls sideways. */
+[${LF_ATTR}="collapse"] > [${LF_BADGE_ATTR}] { position: static !important; display: block; width: 100%; min-width: 0; box-sizing: border-box; padding: 10px 12px; contain: inline-size; }
 [${LF_BADGE_ATTR}="quiet"] { opacity: 0; transition: opacity 120ms; }
 :hover > [${LF_BADGE_ATTR}="quiet"], [${LF_BADGE_ATTR}="quiet"]:focus-within { opacity: 1; }`;
 
