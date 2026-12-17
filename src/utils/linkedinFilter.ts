@@ -76,6 +76,8 @@ export interface LfSettings {
   appliedCompanyDays: number;
   presets: Preset[];
   llm: LlmSettings;
+  /** Job Tracker (localhost app): the shared list of applications Snapkey reads and reports to. */
+  jobTracker: { enabled: boolean; url: string };
 }
 
 /** The candidate the filter and the LLM score against (spec §7). */
@@ -267,6 +269,7 @@ export const DEFAULT_LF_SETTINGS: LfSettings = {
     dailyBudget: 150,
     autoScore: false,
   },
+  jobTracker: { enabled: true, url: "http://localhost:3210" },
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -308,6 +311,7 @@ export function migrateLfSettings(raw: unknown): LfSettings {
     ...stored,
     rules: { ...DEFAULT_LF_SETTINGS.rules, ...(isObject(stored.rules) ? stored.rules : {}) },
     llm: { ...DEFAULT_LF_SETTINGS.llm, ...(isObject(stored.llm) ? stored.llm : {}) },
+    jobTracker: { ...DEFAULT_LF_SETTINGS.jobTracker, ...(isObject(stored.jobTracker) ? stored.jobTracker : {}) },
     schemaVersion: LF_SCHEMA_VERSION,
   };
 }

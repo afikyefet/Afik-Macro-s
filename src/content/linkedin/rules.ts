@@ -6,6 +6,7 @@
 import type { JobState } from "../../utils/jobHistory";
 import { normalizeName, yearsDev } from "../../utils/linkedinFilter";
 import { companyAppliedWithin, type Tracker } from "../../utils/linkedinTracker";
+import type { JtMatch } from "../../utils/jobTracker";
 import type {
   JobDetails,
   LfSettings,
@@ -25,6 +26,8 @@ export interface RuleInput {
   llm?: LlmResult;
   /** Snapkey's own job history for this job. */
   historyState?: JobState | null;
+  /** This job, or another job at its company, in Job Tracker's applied index. */
+  jt?: JtMatch | null;
 }
 
 export interface RuleContext {
@@ -125,7 +128,8 @@ export const RULES: Partial<Record<RuleId, Rule>> = {
   },
   hidePromoted: ({ card }) => (card.promoted ? block("Promoted") : null),
   hideViewed: ({ card, historyState }) => (card.viewed || historyState === "viewed" ? block("Viewed") : null),
-  hideApplied: ({ card, historyState }) => (card.applied || historyState === "applied" ? block("Applied") : null),
+  hideApplied: ({ card, historyState, jt }) =>
+    card.applied || historyState === "applied" ? block("Applied") : jt?.kind === "job" ? block("Applied · Job Tracker") : null,
   easyApplyOnly: ({ card }) => (card.easyApply ? null : block("No Easy Apply")),
   workplace: ({ card }, { settings }) =>
     card.workplace && !settings.workplaceAllowed.includes(card.workplace) ? block(WORKPLACE_LABEL[card.workplace]) : null,
@@ -140,8 +144,11 @@ export const RULES: Partial<Record<RuleId, Rule>> = {
   },
   hideReposted: ({ card }) => (card.reposted ? block("Reposted") : null),
   dedupe: (_, { isDuplicate }) => (isDuplicate ? warn("Duplicate") : null),
-  appliedCompany: ({ card }, { settings, tracker, now }) =>
-    tracker && companyAppliedWithin(tracker, card.company, settings.appliedCompanyDays, now) ? block("Applied to company") : null,
+  appliedCompany: ({ card, jt }, { settings, tracker, now }) => {
+    if (tracker && companyAppliedWithin(tracker, card.company, settings.appliedCompanyDays, now)) return block("Applied to company");
+    // Softer: Job Tracker knows another application here, maybe older than the window or made outside LinkedIn.
+    return jt?.kind === "company" ? warn(`Applied to ${jt.item.role || "a job here"}${jt.item.first_applied ? ` on ${jt.item.first_applied}` : ""}`) : null;
+  },
 
   maxYoe: (input, { profile }) => {
     const years = minYears(input);

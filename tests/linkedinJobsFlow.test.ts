@@ -14,7 +14,8 @@ import { DEFAULT_LF_SETTINGS, LF_LLM_KEY, LF_MESSAGES, LF_SETTINGS_KEY, type Llm
 
 const JOB = "4473487960";
 const store: Record<string, unknown> = {
-  [LF_SETTINGS_KEY]: { ...DEFAULT_LF_SETTINGS, llm: { ...DEFAULT_LF_SETTINGS.llm, enabled: true } },
+  // Job Tracker sync off: its pull message would be counted with the scoring calls (tests/jobTracker.test.ts covers it).
+  [LF_SETTINGS_KEY]: { ...DEFAULT_LF_SETTINGS, llm: { ...DEFAULT_LF_SETTINGS.llm, enabled: true }, jobTracker: { ...DEFAULT_LF_SETTINGS.jobTracker, enabled: false } },
   // The content script must never read this.
   [LF_LLM_KEY]: "sk-ant-secret",
 };

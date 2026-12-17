@@ -3,6 +3,8 @@ import { STORAGE_KEY } from "../../types/macro";
 import { getAllMacros, incrementMacroUsage } from "../../utils/storage";
 import { processMacroVariables } from "../../utils/variables";
 import { handleScoreJob, isScoreJobRequest } from "./llm";
+import { appliedSyncItems, enqueueSync, JT_MESSAGES, syncJobTracker } from "../../utils/jobTracker";
+import { getTracker, TRACKER_KEY, type Tracker } from "../../utils/linkedinTracker";
 
 const CONTEXT_MENU_PARENT_ID = "macro-manager-parent";
 
@@ -152,6 +154,38 @@ browser.commands.onCommand.addListener(async (command, tab) => {
 browser.runtime.onMessage.addListener((message: unknown, sender) => {
   if (sender.id !== browser.runtime.id || !isScoreJobRequest(message)) return;
   return handleScoreJob(message);
+});
+
+/**
+ * Job Tracker sync. A LinkedIn jobs tab asks for a pull when it opens and every 10 minutes while open;
+ * "Import all applied jobs" asks to send every applied job. Status changes to applied are queued as they happen.
+ */
+browser.runtime.onMessage.addListener((message: unknown, sender) => {
+  const type = (message as { type?: unknown } | null)?.type;
+  if (sender.id !== browser.runtime.id) return;
+  if (type === JT_MESSAGES.PULL) syncJobTracker().catch(() => undefined);
+  if (type === JT_MESSAGES.PUSH_ALL)
+    getTracker()
+      .then((tracker) => enqueueSync(appliedSyncItems({}, tracker)))
+      .then(syncJobTracker)
+      .catch((error) => console.error("Snapkey: Job Tracker push failed:", error));
+});
+
+/** Batches a burst of tracker writes (an import writes one job at a time) into one request. */
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes[TRACKER_KEY]) return;
+  const before = (changes[TRACKER_KEY].oldValue as Tracker | undefined) ?? {};
+  const after = (changes[TRACKER_KEY].newValue as Tracker | undefined) ?? {};
+  const items = appliedSyncItems(before, after);
+  if (!items.length) return;
+  enqueueSync(items)
+    .then(() => {
+      clearTimeout(flushTimer);
+      flushTimer = setTimeout(() => syncJobTracker().catch(() => undefined), 3000);
+    })
+    .catch((error) => console.error("Snapkey: failed to queue Job Tracker sync:", error));
 });
 
 /**

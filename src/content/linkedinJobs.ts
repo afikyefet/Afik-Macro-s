@@ -42,6 +42,7 @@ import type { FilterStats, LfSettings, Profile, Verdict } from "../utils/linkedi
 import { getLfSettings, getProfile, LF_MESSAGES, onLfSettingsChanged, onProfileChanged, updateLfSettings } from "../utils/linkedinFilter";
 import type { Tracker, TrackerStatus } from "../utils/linkedinTracker";
 import { getTracker, isAppliedStatus, onTrackerChanged, removeTrackedJob, updateTrackedJob } from "../utils/linkedinTracker";
+import { getAppliedIndex, JT_MESSAGES, JT_PULL_MS, matchApplied, onAppliedIndexChanged, type AppliedIndexCache } from "../utils/jobTracker";
 import {
   getJobHistory,
   isLinkedInHost,
@@ -81,6 +82,9 @@ let lastDegraded: HealthField[] = [];
 /** Normalized company + title → first job id seen this session. */
 const dedupeFirst = new Map<string, string>();
 let tracker: Tracker = {};
+/** Job Tracker's applied index, as the background last cached it. */
+let jtIndex: AppliedIndexCache | null = null;
+let jtPulledAt = 0;
 /**
  * Normalized company + title → tracked job id, so a repost of a job saved or applied to in an earlier session counts as a duplicate.
  * shortcut: jobs only viewed in earlier sessions aren't remembered; store (company, title) per job if that's wanted.
@@ -296,6 +300,20 @@ function readOpenJob(url: URL): void {
   if (lf.llm.enabled && lf.llm.autoScore) score(detail.jobId);
 }
 
+/** This job (or its company) in Job Tracker's applied index; null with the sync off or before the card is parsed. */
+function jtMatch(jobId: string) {
+  const card = parsedCards.get(jobId);
+  return lf?.jobTracker.enabled && card ? matchApplied(jtIndex, card) : null;
+}
+
+/** Asks the background to refresh the index, at most every JT_PULL_MS, while a jobs page is open. Fails quietly. */
+function pullJobTracker(): void {
+  const url = new URL(location.href);
+  if (!lf?.jobTracker.enabled || !(detectPage(url) || isAppliedTrackerPage(url)) || Date.now() - jtPulledAt < JT_PULL_MS) return;
+  jtPulledAt = Date.now();
+  chrome.runtime.sendMessage({ type: JT_MESSAGES.PULL }).catch(() => undefined);
+}
+
 /** Tracker status, and LLM state: its verdict line, a pending or failed score, or a Score control once the description was read. */
 function cardExtras(jobId: string, data: JobData | undefined, title: string): CardExtras {
   const extras: CardExtras = { status: tracker[jobId]?.status, title };
@@ -345,7 +363,13 @@ function runFilter(): void {
     if (!card || !host.isConnected) continue;
     const data = jobData(id);
     // Cached LLM results count only while LLM scoring is on; the description regexes are the fallback.
-    const input = { card, details: data?.details, llm: lf.llm.enabled ? data?.llm : undefined, historyState: history[id]?.state };
+    const input = {
+      card,
+      details: data?.details,
+      llm: lf.llm.enabled ? data?.llm : undefined,
+      historyState: history[id]?.state,
+      jt: jtMatch(id),
+    };
     const verdict = evaluate(input, { ...ctx, isDuplicate: isDuplicate(card) });
     sessionVerdicts.set(id, verdict);
     verdicts.push([host, verdict, cardExtras(id, data, card.title)]);
@@ -431,6 +455,7 @@ function importAllApplied(): void {
     (seen) => {
       importState = { running: false, seen, done: true };
       renderImportPill();
+      if (lf?.jobTracker.enabled) chrome.runtime.sendMessage({ type: JT_MESSAGES.PUSH_ALL }).catch(() => undefined);
     },
     (error) => {
       importState = { running: false, seen: 0, done: false };
@@ -466,17 +491,19 @@ function scan(): void {
   syncStyle();
   const url = new URL(location.href);
   const { paints, updates, cards } = planScan(document, url, history);
+  readCards(cards, url);
   for (const [host, planned] of paints) {
-    const state = highlightOn() ? planned : null;
+    // Job Tracker's applications get the applied tint too; the filter chip says where it came from.
+    const state = !highlightOn() ? null : jtMatch(cards.get(host)!)?.kind === "job" ? "applied" : planned;
     if (!state) host.removeAttribute(JOB_STATE_ATTR);
     else if (host.getAttribute(JOB_STATE_ATTR) !== state) host.setAttribute(JOB_STATE_ATTR, state);
   }
   record(updates);
-  readCards(cards, url);
   syncLinkedInApplied({ paints, updates, cards });
   syncAppliedTrackerPage(url);
   renderImportPill();
   readOpenJob(url);
+  pullJobTracker();
   runFilter();
 }
 
@@ -520,7 +547,14 @@ function applyState(): void {
 export async function initializeLinkedInJobs(): Promise<void> {
   if (window.top !== window || !isLinkedInHost(location.hostname)) return;
   let tracked: Tracker;
-  [settings, history, lf, profile, tracked] = await Promise.all([getSettings(), getJobHistory(), getLfSettings(), getProfile(), getTracker()]);
+  [settings, history, lf, profile, tracked, jtIndex] = await Promise.all([
+    getSettings(),
+    getJobHistory(),
+    getLfSettings(),
+    getProfile(),
+    getTracker(),
+    getAppliedIndex(),
+  ]);
   setTracker(tracked);
   if (lf.enabled) sweepJobData().catch(logError("clear expired job details"));
 
@@ -545,6 +579,12 @@ export async function initializeLinkedInJobs(): Promise<void> {
     setTracker(next);
     runFilter();
   });
+  onAppliedIndexChanged((next) => {
+    jtIndex = next;
+    scheduleScan();
+  });
+  // An idle jobs page has no mutations to scan on, so the 10-minute pull also runs on a timer.
+  window.setInterval(pullJobTracker, 60_000);
   chrome.runtime.onMessage.addListener(answerStats);
 
   if (document.readyState === "loading") {

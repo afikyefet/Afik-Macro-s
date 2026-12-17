@@ -7,6 +7,7 @@ import { isSiteBlocked } from "~/utils/settings";
 import { isLinkedInHost } from "~/utils/jobHistory";
 import { LinkedInPresets } from "./LinkedInPresets";
 import { getLfSettings, LF_MESSAGES, onLfSettingsChanged, updateLfSettings, type FilterStats } from "~/utils/linkedinFilter";
+import { getAppliedIndex } from "~/utils/jobTracker";
 import { CAREER_AUTOFILL_MESSAGES, type CareerAutofillFillResponse } from "~/utils/careerProfile";
 import { Brand, ConfirmDialog, Kbd, Switch, useToast } from "~/components/controls";
 import { MacroEditor } from "~/components/MacroEditor";
@@ -47,6 +48,11 @@ function App() {
   }, []);
 
   const [filterStats, setFilterStats] = useState<FilterStats | null>(null);
+  const [jtOffline, setJtOffline] = useState(false);
+
+  useEffect(() => {
+    Promise.all([getLfSettings(), getAppliedIndex()]).then(([s, index]) => setJtOffline(s.jobTracker.enabled && !!index?.offlineSince));
+  }, []);
 
   useEffect(() => {
     setFilterStats(null);
@@ -361,6 +367,9 @@ function App() {
                 {filterStats.processed} jobs checked · {filterStats.dimmed} dimmed · {filterStats.hidden} hidden ·{" "}
                 {filterStats.collapsed} collapsed · {filterStats.highlighted} highlighted
               </p>
+            )}
+            {jtOffline && isLinkedInHost(currentHost) && (
+              <p className="job-stats">Job Tracker offline · using the last copy</p>
             )}
             {isLinkedInHost(currentHost) && <LinkedInPresets />}
           </div>

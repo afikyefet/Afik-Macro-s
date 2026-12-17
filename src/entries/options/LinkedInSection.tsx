@@ -338,6 +338,25 @@ function TrackerRules({ api }: { api: SettingsApi }) {
   );
 }
 
+function JobTrackerSync({ api }: { api: SettingsApi }) {
+  const { settings, patch } = api;
+  const jt = settings.jobTracker;
+  return (
+    <div className="sk-settings-group">
+      <div className="sk-row">
+        <div>
+          <div className="sk-row-title">Job Tracker</div>
+          <p className="sk-hint">
+            Mark jobs Job Tracker knows you applied to, and send your LinkedIn applications to it. Local app only.
+          </p>
+        </div>
+        <Switch label="Sync with Job Tracker" checked={jt.enabled} onChange={(enabled) => patch({ jobTracker: { ...jt, enabled } })} />
+      </div>
+      <TextField label="Job Tracker URL" value={jt.url} onCommit={(url) => patch({ jobTracker: { ...jt, url: url || DEFAULT_LF_SETTINGS.jobTracker.url } })} />
+    </div>
+  );
+}
+
 /** Text input saved when it loses focus, so each keystroke doesn't re-run the filter in open LinkedIn tabs. */
 function TextField({ label, value, onCommit }: { label: string; value: string; onCommit: (value: string) => void }) {
   const [draft, setDraft] = useState(value);
@@ -452,6 +471,9 @@ export function LinkedInSection({ onError, onSaved }: Callbacks) {
       </div>
       <div className="panel sk-card">
         <TrackerRules api={api} />
+      </div>
+      <div className="panel sk-card">
+        <JobTrackerSync api={api} />
       </div>
 
       <div className="panel sk-card">
