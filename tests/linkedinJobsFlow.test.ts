@@ -89,6 +89,18 @@ describe("job filter on a live-shaped page", () => {
     expect(chips()).toContain("Senior level");
   });
 
+  it("puts a job LinkedIn shows as applied into the tracker without touching the others", async () => {
+    const tracked = () => store[TRACKER_KEY] as Record<string, unknown> | undefined;
+    await vi.waitFor(() => expect(tracked()?.["4436033772"]).toBeDefined());
+    expect(tracked()!["4436033772"]).toMatchObject({
+      status: "applied",
+      title: "Full Stack Engineer",
+      company: "Astelia",
+      url: "https://www.linkedin.com/jobs/view/4436033772/",
+    });
+    expect(Object.keys(tracked()!)).toEqual(["4436033772"]);
+  });
+
   it("tracks a job from its badge with a snapshot for the CSV, and marks it applied in the job history", async () => {
     badge()!.querySelector<HTMLElement>('[data-action="status:applied"]')!.click();
     await vi.waitFor(() => expect((store[TRACKER_KEY] as Record<string, unknown>)?.[JOB]).toBeDefined());
@@ -108,7 +120,7 @@ describe("job filter on a live-shaped page", () => {
     const listener = onMessage.mock.calls[0][0];
     const sendResponse = vi.fn();
     listener({ type: LF_MESSAGES.STATS }, {}, sendResponse);
-    expect(sendResponse).toHaveBeenCalledWith({ processed: 6, hidden: 0, dimmed: expect.any(Number), highlighted: 0 });
+    expect(sendResponse).toHaveBeenCalledWith({ processed: 6, hidden: 0, dimmed: expect.any(Number), collapsed: 0, highlighted: 0 });
     expect(sendResponse.mock.calls[0][0].dimmed).toBeGreaterThan(0);
 
     const other = vi.fn();

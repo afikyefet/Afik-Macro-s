@@ -88,7 +88,12 @@ export function LinkedInTrackerPanel({ onError, onSaved }: { onError: (message: 
         <div>
           <div className="sk-row-title">Tracked jobs</div>
           <p className="sk-hint">
-            Jobs you marked on LinkedIn, with their status and your notes. Kept on this device only.
+            Jobs you marked on LinkedIn, with their status and your notes. Kept on this device only. Jobs LinkedIn shows as
+            applied are added by themselves; to pull in older applications, page through{" "}
+            <a href="https://www.linkedin.com/jobs-tracker/?stage=applied" target="_blank" rel="noreferrer">
+              LinkedIn's applied list
+            </a>
+            .
           </p>
         </div>
         <button

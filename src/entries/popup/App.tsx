@@ -359,7 +359,7 @@ function App() {
             {filterStats && (
               <p className="job-stats" aria-live="polite">
                 {filterStats.processed} jobs checked · {filterStats.dimmed} dimmed · {filterStats.hidden} hidden ·{" "}
-                {filterStats.highlighted} highlighted
+                {filterStats.collapsed} collapsed · {filterStats.highlighted} highlighted
               </p>
             )}
             {isLinkedInHost(currentHost) && <LinkedInPresets />}

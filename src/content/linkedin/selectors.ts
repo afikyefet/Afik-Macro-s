@@ -37,6 +37,13 @@ export const SELECTORS = {
   /** New layout: the description section's key ends with the job id it shows. */
   newLayoutDescriptionPrefix: "JobDetails_AboutTheJob_",
   description: ["#job-details", ".jobs-description__container"],
+  /**
+   * LinkedIn's own job tracker (/jobs-tracker/?stage=applied): hashed classes and random componentkeys, so cards are
+   * found by their job link. Inside it, <p> lines: title, "Company · Location (On-site)", "Applied 6h ago", "(Posted 2d ago)".
+   */
+  trackerJobLink: 'main a[href*="/jobs/view/"]',
+  /** The tracker's Next page button; LinkedIn swaps its testid to "…-hidden" on the last page. */
+  trackerNext: 'button[data-testid="pagination-controls-next-button-visible"]',
   /** Success banner that replaces the Apply button once you've applied. */
   appliedBanner: ".jobs-s-apply .artdeco-inline-feedback--success",
 } as const;

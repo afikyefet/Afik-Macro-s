@@ -37,6 +37,75 @@ export function detectPage(url: URL): JobsPage | null {
   return null;
 }
 
+/** LinkedIn's own job tracker, filtered to applications: every card there is a job the user applied to. */
+export function isAppliedTrackerPage(url: URL): boolean {
+  return /^\/jobs-tracker(\/|$)/.test(url.pathname) && url.searchParams.get("stage") === "applied";
+}
+
+export interface AppliedJob {
+  jobId: string;
+  title: string;
+  company: string;
+  /** When the application was sent (ms), from LinkedIn's "Applied 6h ago"; `now` when that line is missing. */
+  appliedAt: number;
+}
+
+const AGO_MS: Record<string, number> = { m: 60e3, h: 3600e3, d: 864e5, w: 6048e5, mo: 2592e6, yr: 31536e6 };
+
+/** "Applied 6h ago" / "Applied 2 weeks ago" → approximate time; null when the text isn't an "ago" line. */
+export function parseAgo(text: string, now: number): number | null {
+  const m = text.match(/(\d+)\s*(mo|m|h|d|w|yr|minute|hour|day|week|month|year)\w*\s+ago/i);
+  if (!m) return null;
+  const unit = m[2].toLowerCase();
+  const ms = AGO_MS[unit] ?? AGO_MS[{ minute: "m", hour: "h", day: "d", week: "w", month: "mo", year: "yr" }[unit] ?? ""];
+  return ms ? now - Number(m[1]) * ms : null;
+}
+
+/** Cards of the applied-jobs tracker page (see SELECTORS.trackerJobLink). */
+export function findAppliedJobs(root: ParentNode, now = Date.now()): AppliedJob[] {
+  const jobs: AppliedJob[] = [];
+  for (const link of Array.from(root.querySelectorAll(S.trackerJobLink))) {
+    const jobId = jobIdFromHref(link.getAttribute("href"));
+    const [title = "", companyLine = "", ...rest] = Array.from(link.querySelectorAll("p"), (p) => textLines(p)[0] ?? "");
+    if (!jobId || !title) continue;
+    const applied = rest.find((line) => /^applied\b/i.test(line));
+    jobs.push({ jobId, title, company: companyLine.split(" · ")[0].trim(), appliedAt: (applied && parseAgo(applied, now)) || now });
+  }
+  return jobs;
+}
+
+function waitUntil(test: () => boolean, timeoutMs: number): Promise<boolean> {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => (test() ? resolve(true) : Date.now() - start > timeoutMs ? resolve(false) : setTimeout(tick, 150));
+    tick();
+  });
+}
+
+/**
+ * Walks the applied-jobs list page by page: `onPage` gets each page's cards, then Next is clicked until it is gone or
+ * a page stops changing. Resolves with the number of distinct jobs seen. Pages are swapped in place by LinkedIn.
+ */
+export async function walkAppliedPages(root: ParentNode, onPage: (jobs: AppliedJob[]) => void, timeoutMs = 8000): Promise<number> {
+  const seen = new Set<string>();
+  const ids = () => findAppliedJobs(root).map((job) => job.jobId).join();
+  for (;;) {
+    const jobs = findAppliedJobs(root);
+    for (const job of jobs) seen.add(job.jobId);
+    onPage(jobs);
+    const next = root.querySelector<HTMLElement>(S.trackerNext);
+    if (!next) return seen.size;
+    const before = ids();
+    next.click();
+    // The old cards unmount before the new ones render, so wait for a different, non-empty page.
+    const changed = await waitUntil(() => {
+      const now = ids();
+      return now !== "" && now !== before;
+    }, timeoutMs);
+    if (!changed) return seen.size;
+  }
+}
+
 export function jobIdFromHref(href: string | null | undefined): string | null {
   return href?.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d+)(?=[/?#]|$)/)?.[1] ?? null;
 }

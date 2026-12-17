@@ -33,6 +33,7 @@ export const TRACKER_KEY = "lf:tracker";
 
 /** Interviewing and rejected only happen after applying. */
 const APPLIED_STATUSES: ReadonlySet<TrackerStatus> = new Set(["applied", "interviewing", "rejected"]);
+export const isAppliedStatus = (status: TrackerStatus | undefined): boolean => status !== undefined && APPLIED_STATUSES.has(status);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export async function getTracker(): Promise<Tracker> {
@@ -56,10 +57,7 @@ function write(change: (tracker: Tracker) => boolean): Promise<void> {
  * Track a job or change it (status, note, snapshot fields). A new job starts as "saved".
  * An applied status also goes into Snapkey's job history, so the card tint agrees with the tracker.
  */
-export async function updateTrackedJob(
-  jobId: string,
-  patch: Partial<Omit<TrackedJob, "at" | "appliedAt">>
-): Promise<void> {
+export async function updateTrackedJob(jobId: string, patch: Partial<Omit<TrackedJob, "at">>): Promise<void> {
   const now = Date.now();
   let applied = false;
   await write((tracker) => {

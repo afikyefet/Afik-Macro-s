@@ -6,8 +6,12 @@ import {
   collectCards,
   degradedFields,
   detectPage,
+  findAppliedJobs,
   findCards,
+  isAppliedTrackerPage,
+  parseAgo,
   parseCard,
+  walkAppliedPages,
   readDetail,
   textLines,
   type JobCard,
@@ -359,5 +363,70 @@ describe("degradedFields", () => {
   it("needs a few cards before judging", () => {
     expect(degradedFields(make(4, { title: "", location: "" }, 4))).toEqual([]);
     expect(degradedFields(make(5, { title: "", location: "" }, 5))).toEqual(["title", "location"]);
+  });
+});
+
+describe("LinkedIn's applied-jobs tracker page", () => {
+  const NOW = 1_000_000_000_000;
+  const HOUR = 3600e3;
+  const DAY = 24 * HOUR;
+
+  it("detects only the applied stage of /jobs-tracker/", () => {
+    expect(isAppliedTrackerPage(new URL("https://www.linkedin.com/jobs-tracker/?stage=applied"))).toBe(true);
+    expect(isAppliedTrackerPage(new URL("https://www.linkedin.com/jobs-tracker/?stage=saved"))).toBe(false);
+    expect(isAppliedTrackerPage(new URL("https://www.linkedin.com/jobs-tracker/"))).toBe(false);
+    expect(isAppliedTrackerPage(new URL("https://www.linkedin.com/jobs/search/?stage=applied"))).toBe(false);
+  });
+
+  it.each([
+    ["Applied 6h ago", NOW - 6 * HOUR],
+    ["Applied 1d ago", NOW - DAY],
+    ["Applied 2w ago", NOW - 14 * DAY],
+    ["Applied 3mo ago", NOW - 90 * DAY],
+    ["Applied 1yr ago", NOW - 365 * DAY],
+    ["Applied 5m ago", NOW - 5 * 60e3],
+    ["Applied 2 weeks ago", NOW - 14 * DAY],
+    ["(Posted 2d ago)", NOW - 2 * DAY],
+    ["Applied on company site", null],
+  ])("parseAgo(%j)", (text, expected) => {
+    expect(parseAgo(text, NOW)).toBe(expected);
+  });
+
+  it("pages through the list with Next, and stops when a page doesn't change", async () => {
+    const page = (ids: string[], last: boolean) =>
+      `<main id="workspace">${ids
+        .map((id) => `<div><a href="https://www.linkedin.com/jobs/view/${id}/"><p>Job ${id}</p><p>Acme · Tel Aviv</p><p>Applied 1d ago</p></a></div>`)
+        .join("")}<button data-testid="pagination-controls-next-button-${last ? "hidden" : "visible"}">Next</button></main>`;
+    document.body.innerHTML = page(["1", "2"], false);
+    const pages = [["3", "4"], ["5"]];
+    document.body.addEventListener("click", (event) => {
+      if (!(event.target as Element).matches('[data-testid="pagination-controls-next-button-visible"]')) return;
+      const ids = pages.shift();
+      if (ids) document.body.innerHTML = page(ids, pages.length === 0);
+    });
+    const seen: string[][] = [];
+    expect(await walkAppliedPages(document, (jobs) => seen.push(jobs.map((j) => j.jobId)))).toBe(5);
+    expect(seen).toEqual([["1", "2"], ["3", "4"], ["5"]]);
+
+    // A Next that leads nowhere ends the walk instead of hanging.
+    document.body.innerHTML = page(["9"], false);
+    expect(await walkAppliedPages(document, () => undefined, 200)).toBe(1);
+  });
+
+  it("reads job id, title, company and applied time from each card link", () => {
+    const card = (id: string, title: string, companyLine: string, applied?: string) =>
+      `<div><div><button aria-label="Overflow menu"></button></div><div>
+        <a href="https://www.linkedin.com/jobs/view/${id}/" target="_blank" componentkey="x"><div><figure></figure><div>
+          <p>${title}</p><p>${companyLine}</p><div>${applied ? `<p>${applied}</p>` : ""}<p>(Posted 2d ago)</p></div>
+        </div></div></a></div><div><p>Notes</p><a href="https://www.linkedin.com/jobs-tracker/?stage=applied">Add note</a></div></div>`;
+    document.body.innerHTML = `<main id="workspace">${card("4477054839", "Full Stack Engineer", "afik smart transportation · Rosh HaAyin (On-site)", "Applied 6h ago")}${card(
+      "4475396454",
+      "Backend Engineer",
+      "מרטנס | Mertens – מקבוצת מלם תים · Center District, Israel (On-site)"
+    )}</main>`;
+    expect(findAppliedJobs(document, NOW)).toEqual([
+      { jobId: "4477054839", title: "Full Stack Engineer", company: "afik smart transportation", appliedAt: NOW - 6 * HOUR },
+      { jobId: "4475396454", title: "Backend Engineer", company: "מרטנס | Mertens – מקבוצת מלם תים", appliedAt: NOW },
+    ]);
   });
 });

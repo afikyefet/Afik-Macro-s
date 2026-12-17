@@ -177,7 +177,7 @@ export const RULES: Partial<Record<RuleId, Rule>> = {
   },
 };
 
-/** Runs every enabled rule. Any block → the global mode (dim or hide); otherwise any boost → highlight. */
+/** Runs every enabled rule. Any block → the global mode (dim, hide or collapse); otherwise any boost → highlight. */
 export function evaluate(input: RuleInput, ctx: RuleContext): Verdict {
   const reasons: Reason[] = [];
   for (const [ruleId, rule] of Object.entries(RULES) as [RuleId, Rule][]) {

@@ -204,6 +204,7 @@ function WorkplaceChecks({ value, onChange, disabled }: { value: Workplace[]; on
 const MODE_OPTIONS: readonly { value: FilterMode; label: string; hint: string }[] = [
   { value: "dim", label: "Dim", hint: "Jobs that don't fit stay in the list, faded, with the reasons on a badge." },
   { value: "hide", label: "Hide", hint: "Jobs that don't fit disappear. “Show hidden” in the on-page bar brings them back." },
+  { value: "collapse", label: "Collapse", hint: "Jobs that don't fit shrink to their title. A chevron on the card opens and closes them." },
 ];
 
 type SettingsApi = ReturnType<typeof useLfSettings>;

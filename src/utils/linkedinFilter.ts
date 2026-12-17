@@ -6,7 +6,7 @@
 
 export type Workplace = "onsite" | "hybrid" | "remote";
 /** What happens to a card a rule blocks. Dim by default so nothing disappears silently. */
-export type FilterMode = "hide" | "dim";
+export type FilterMode = "hide" | "dim" | "collapse";
 
 /** Rules that need only the card in the list. */
 export const CARD_RULE_IDS = [
@@ -105,7 +105,7 @@ export interface Reason {
 }
 
 export interface Verdict {
-  action: "show" | "highlight" | "dim" | "hide";
+  action: "show" | "highlight" | FilterMode;
   /** 0–100 once description data exists. */
   score?: number;
   reasons: Reason[];
@@ -164,6 +164,7 @@ export interface FilterStats {
   processed: number;
   hidden: number;
   dimmed: number;
+  collapsed: number;
   highlighted: number;
 }
 

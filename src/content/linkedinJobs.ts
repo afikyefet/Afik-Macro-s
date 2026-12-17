@@ -12,6 +12,7 @@
  *
  * The same scan feeds the job filter (./linkedin/*): parsed cards → rules → dim / hide / badges. The open job's
  * description adds details (years, stack, signals) and, when the user opts in, an LLM score from the background.
+ * Jobs LinkedIn itself shows as applied also land in the job tracker, so it agrees with LinkedIn's "Applied" list.
  * Either feature keeps the observer running; each one can be switched off on its own.
  */
 
@@ -20,15 +21,27 @@ import { DEFAULT_SETTINGS, getSettings, onSettingsChanged } from "../utils/setti
 import type { JobHistory, JobState } from "../utils/jobHistory";
 import { SELECTORS as S } from "./linkedin/selectors";
 import type { HealthField, JobCard } from "./linkedin/parse";
-import { cardJobId, collectCards, degradedFields, detectPage, findCards, jobIdFromHref, readDetail, textLines } from "./linkedin/parse";
+import {
+  cardJobId,
+  collectCards,
+  degradedFields,
+  detectPage,
+  findAppliedJobs,
+  findCards,
+  isAppliedTrackerPage,
+  jobIdFromHref,
+  readDetail,
+  textLines,
+  walkAppliedPages,
+} from "./linkedin/parse";
 import { dedupeKey, evaluate, minYears, stackCoverage } from "./linkedin/rules";
 import { extractDetails } from "./linkedin/extract";
-import { clearFilter, LF_BADGE_ATTR, renderFilter, type CardExtras } from "./linkedin/filterUi";
+import { clearFilter, LF_BADGE_ATTR, renderFilter, renderImport, type CardExtras } from "./linkedin/filterUi";
 import { jobData, loadJobData, requestScore, saveDetails, sweepJobData, type JobData } from "../utils/linkedinCache";
 import type { FilterStats, LfSettings, Profile, Verdict } from "../utils/linkedinFilter";
 import { getLfSettings, getProfile, LF_MESSAGES, onLfSettingsChanged, onProfileChanged, updateLfSettings } from "../utils/linkedinFilter";
 import type { Tracker, TrackerStatus } from "../utils/linkedinTracker";
-import { getTracker, onTrackerChanged, removeTrackedJob, updateTrackedJob } from "../utils/linkedinTracker";
+import { getTracker, isAppliedStatus, onTrackerChanged, removeTrackedJob, updateTrackedJob } from "../utils/linkedinTracker";
 import {
   getJobHistory,
   isLinkedInHost,
@@ -45,6 +58,8 @@ const STYLE_ID = "snapkey-job-highlight";
 const APPLIED_STATUS_TEXT = /^applied\s+(on|via|to|\d|an?\s|yesterday|today|just)/i;
 /** Longest status line worth matching; anything longer is a whole card or section. */
 const MAX_STATUS_LENGTH = 60;
+
+const jobUrl = (jobId: string) => `https://www.linkedin.com/jobs/view/${jobId}/`;
 
 const SCAN_DEBOUNCE_MS = 200;
 const SCAN_THROTTLE_MS = 500;
@@ -282,8 +297,8 @@ function readOpenJob(url: URL): void {
 }
 
 /** Tracker status, and LLM state: its verdict line, a pending or failed score, or a Score control once the description was read. */
-function cardExtras(jobId: string, data: JobData | undefined): CardExtras {
-  const extras: CardExtras = { status: tracker[jobId]?.status };
+function cardExtras(jobId: string, data: JobData | undefined, title: string): CardExtras {
+  const extras: CardExtras = { status: tracker[jobId]?.status, title };
   if (!lf?.llm.enabled) return extras;
   if (data?.llm) extras.note = data.llm.one_line_verdict;
   else if (data?.scoring) extras.llm = data.scoring;
@@ -293,7 +308,13 @@ function cardExtras(jobId: string, data: JobData | undefined): CardExtras {
 
 function setTracker(next: Tracker): void {
   tracker = next;
-  trackedKeys = new Map(Object.entries(next).map(([id, job]) => [dedupeKey(job), id]));
+  trackedKeys = new Map();
+  // The earliest tracked job is the original, later ones with the same key are its reposts.
+  // shortcut: `at` moves with every status change; store a tracked-at time if that misorders reposts.
+  for (const [id, job] of Object.entries(next).sort(([, a], [, b]) => a.at - b.at)) {
+    const key = dedupeKey(job);
+    if (!trackedKeys.has(key)) trackedKeys.set(key, id);
+  }
 }
 
 function isDuplicate(card: JobCard): boolean {
@@ -327,7 +348,7 @@ function runFilter(): void {
     const input = { card, details: data?.details, llm: lf.llm.enabled ? data?.llm : undefined, historyState: history[id]?.state };
     const verdict = evaluate(input, { ...ctx, isDuplicate: isDuplicate(card) });
     sessionVerdicts.set(id, verdict);
-    verdicts.push([host, verdict, cardExtras(id, data)]);
+    verdicts.push([host, verdict, cardExtras(id, data, card.title)]);
   }
   renderFilter({
     settings: lf,
@@ -359,11 +380,68 @@ function track(host: Element, status: TrackerStatus | null): void {
     status,
     title: card.title,
     company: card.company,
-    url: `https://www.linkedin.com/jobs/view/${id}/`,
+    url: jobUrl(id),
     score: sessionVerdicts.get(id)?.score,
     yrs: minYears({ card, details: data?.details, llm }),
     missingMustHaves: llm?.missing_must_haves ?? coverage?.missing ?? [],
   }).catch(logError("track job"));
+}
+
+/** Applied jobs pushed to the tracker this session, so a scan doesn't write them again before the tracker change arrives. */
+const syncedApplied = new Set<string>();
+
+/** A job LinkedIn reports as applied → tracker, unless it already has an applied-family status the user chose. */
+function trackApplied(id: string, title: string, company: string, appliedAt: number): void {
+  if (syncedApplied.has(id) || isAppliedStatus(tracker[id]?.status)) return;
+  syncedApplied.add(id);
+  updateTrackedJob(id, { status: "applied", title, company, url: jobUrl(id), appliedAt }).catch(logError("track applied job"));
+}
+
+/**
+ * Jobs LinkedIn shows as applied (card badge, the open job's banner, or an earlier session's history) → tracker.
+ * Cards without a title haven't rendered yet; the next scan gets them.
+ */
+function syncLinkedInApplied({ paints, updates, cards }: ScanPlan): void {
+  const ids = new Set(Object.keys(updates).filter((id) => updates[id] === "applied"));
+  for (const [host, state] of paints) if (state === "applied") ids.add(cards.get(host)!);
+  for (const id of ids) {
+    const [title, company] = titleAndCompany(id);
+    if (title) trackApplied(id, title, company, history[id]?.at ?? Date.now());
+  }
+}
+
+/** LinkedIn's own applied-jobs list → tracker, one page at a time as the user pages through it. */
+function syncAppliedTrackerPage(url: URL): void {
+  if (!isAppliedTrackerPage(url)) return;
+  for (const job of findAppliedJobs(document)) trackApplied(job.jobId, job.title, job.company, job.appliedAt);
+}
+
+let importState = { running: false, seen: 0, done: false };
+
+/** "Import all" on the applied list: pages through it and tracks every job on the way. */
+function importAllApplied(): void {
+  if (importState.running) return;
+  importState = { running: true, seen: 0, done: false };
+  renderImportPill();
+  walkAppliedPages(document, (jobs) => {
+    for (const job of jobs) trackApplied(job.jobId, job.title, job.company, job.appliedAt);
+    importState = { ...importState, seen: importState.seen + jobs.length };
+    renderImportPill();
+  }).then(
+    (seen) => {
+      importState = { running: false, seen, done: true };
+      renderImportPill();
+    },
+    (error) => {
+      importState = { running: false, seen: 0, done: false };
+      renderImportPill();
+      logError("import applied jobs")(error);
+    }
+  );
+}
+
+function renderImportPill(): void {
+  renderImport(isAppliedTrackerPage(new URL(location.href)) ? { ...importState, onImport: importAllApplied } : null);
 }
 
 /**
@@ -374,7 +452,13 @@ function answerStats(message: unknown, _sender: chrome.runtime.MessageSender, se
   if ((message as { type?: unknown } | null)?.type !== LF_MESSAGES.STATS) return;
   if (!filterOn() || !detectPage(new URL(location.href))) return;
   const count = (action: Verdict["action"]) => [...sessionVerdicts.values()].filter((v) => v.action === action).length;
-  sendResponse({ processed: sessionVerdicts.size, hidden: count("hide"), dimmed: count("dim"), highlighted: count("highlight") });
+  sendResponse({
+    processed: sessionVerdicts.size,
+    hidden: count("hide"),
+    dimmed: count("dim"),
+    collapsed: count("collapse"),
+    highlighted: count("highlight"),
+  });
 }
 
 function scan(): void {
@@ -389,6 +473,9 @@ function scan(): void {
   }
   record(updates);
   readCards(cards, url);
+  syncLinkedInApplied({ paints, updates, cards });
+  syncAppliedTrackerPage(url);
+  renderImportPill();
   readOpenJob(url);
   runFilter();
 }
