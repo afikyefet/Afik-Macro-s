@@ -1,0 +1,19 @@
+{
+  "aliases": { "מרטנס mertens מקבוצת מלם תים": "mertens" },
+  "cases": [
+    { "name": "abra", "key": "abra" },
+    { "name": "Abra", "key": "abra" },
+    { "name": "abra (R&D / Devalore group)", "key": "abra" },
+    { "name": "  ABRA  ", "key": "abra" },
+    { "name": "Mertens (Malam Team)", "key": "mertens" },
+    { "name": "מרטנס | Mertens – מקבוצת מלם תים", "key": "mertens" },
+    { "name": "Check Point Software Technologies Ltd.", "key": "check point" },
+    { "name": "Acme, Inc.", "key": "acme" },
+    { "name": "Foo LLC", "key": "foo" },
+    { "name": "Harel / Clal / Ayalon", "key": "harel clal ayalon" },
+    { "name": "אלביט מערכות בע\"מ", "key": "אלביט מערכות" },
+    { "name": "אלביט מערכות בעמ", "key": "אלביט מערכות" },
+    { "name": "monday.com", "key": "monday com" },
+    { "name": "Wolt (DoorDash)", "key": "wolt" }
+  ]
+}

@@ -2,15 +2,40 @@ import type { Macro, MacroStorage } from '../types/macro';
 import { STORAGE_KEY } from '../types/macro';
 
 /**
+ * Macros live in chrome.storage.local: sync caps each item at 8 KB, which the
+ * whole macro list quickly outgrows (saves then fail silently).
+ * Legacy macros found in sync are migrated once on first read.
+ */
+let migration: Promise<void> | null = null;
+
+function migrateFromSync(): Promise<void> {
+  migration ??= (async () => {
+    const local = await chrome.storage.local.get(STORAGE_KEY);
+    if (local[STORAGE_KEY]) return;
+    const sync = await chrome.storage.sync.get(STORAGE_KEY);
+    const legacy = sync[STORAGE_KEY] as MacroStorage | undefined;
+    if (legacy?.macros?.length) {
+      await chrome.storage.local.set({ [STORAGE_KEY]: legacy });
+    }
+    await chrome.storage.sync.remove(STORAGE_KEY);
+  })();
+  return migration;
+}
+
+/** Persist the full macro list. Rejects (instead of failing silently) on quota/runtime errors. */
+async function writeMacros(macros: Macro[]): Promise<void> {
+  await migrateFromSync();
+  await chrome.storage.local.set({ [STORAGE_KEY]: { macros } });
+}
+
+/**
  * Get all macros from storage
  */
 export async function getAllMacros(): Promise<Macro[]> {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get(STORAGE_KEY, (result) => {
-      const storage = result[STORAGE_KEY] as MacroStorage | undefined;
-      resolve(storage?.macros || []);
-    });
-  });
+  await migrateFromSync();
+  const result = await chrome.storage.local.get(STORAGE_KEY);
+  const storage = result[STORAGE_KEY] as MacroStorage | undefined;
+  return storage?.macros || [];
 }
 
 /**
@@ -26,11 +51,7 @@ export async function saveMacro(macro: Macro): Promise<void> {
     macros.push(macro);
   }
   
-  return new Promise((resolve) => {
-    chrome.storage.sync.set({ [STORAGE_KEY]: { macros } }, () => {
-      resolve();
-    });
-  });
+  return writeMacros(macros);
 }
 
 /**
@@ -40,11 +61,7 @@ export async function deleteMacro(id: string): Promise<void> {
   const macros = await getAllMacros();
   const filtered = macros.filter((m) => m.id !== id);
   
-  return new Promise((resolve) => {
-    chrome.storage.sync.set({ [STORAGE_KEY]: { macros: filtered } }, () => {
-      resolve();
-    });
-  });
+  return writeMacros(filtered);
 }
 
 /**
@@ -165,11 +182,8 @@ export async function importMacros(json: string, merge: boolean = true): Promise
 
     const allMacros = merge ? [...existingMacros, ...importedMacros] : importedMacros;
 
-    return new Promise((resolve) => {
-      chrome.storage.sync.set({ [STORAGE_KEY]: { macros: allMacros } }, () => {
-        resolve(importedMacros.length);
-      });
-    });
+    await writeMacros(allMacros);
+    return importedMacros.length;
   } catch (error) {
     console.error("Error importing macros:", error);
     throw error;

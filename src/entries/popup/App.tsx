@@ -1,651 +1,583 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Macro } from "../../types/macro";
-import {
-  createMacro,
-  deleteMacro,
-  exportMacros,
-  getAllMacros,
-  getAllTags,
-  importMacros,
-  incrementMacroUsage,
-  saveMacro,
-} from "../../utils/storage";
-import { AVAILABLE_VARIABLES, processMacroVariables } from "../../utils/variables";
+import type { Macro } from "~/types/macro";
+import { BRAND } from "~/brand/tokens";
+import { deleteMacro, getAllMacros, getAllTags, incrementMacroUsage } from "~/utils/storage";
+import { processMacroVariables } from "~/utils/variables";
+import { isSiteBlocked } from "~/utils/settings";
+import { isLinkedInHost } from "~/utils/jobHistory";
+import { LinkedInPresets } from "./LinkedInPresets";
+import { getLfSettings, LF_MESSAGES, onLfSettingsChanged, updateLfSettings, type FilterStats } from "~/utils/linkedinFilter";
+import { getAppliedIndex } from "~/utils/jobTracker";
+import { CAREER_AUTOFILL_MESSAGES, type CareerAutofillFillResponse } from "~/utils/careerProfile";
+import { Brand, ConfirmDialog, Kbd, Switch, useToast } from "~/components/controls";
+import { MacroEditor } from "~/components/MacroEditor";
+import { TRIGGER_OPTIONS, normalizeHost, useSettings } from "~/components/settingsPanels";
+import { openOptions } from "~/components/openOptions";
 import "./App.css";
 
 type SortOrder = "usage" | "recent" | "alphabetical";
 
-interface ToastState {
-  open: boolean;
-  message: string;
-  type: "positive" | "negative" | "normal";
-}
+const isTypingTarget = (el: EventTarget | null) =>
+  el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
 
 function App() {
   const [macros, setMacros] = useState<Macro[]>([]);
+  const [allTags, setAllTags] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [sortOrder, setSortOrder] = useState<SortOrder>("alphabetical");
-  const [isDialogOpen, setIsDialogOpen] = useState(false);
-  const [editingMacro, setEditingMacro] = useState<Macro | null>(null);
-  const [macroName, setMacroName] = useState("");
-  const [macroContent, setMacroContent] = useState("");
-  const [macroTags, setMacroTags] = useState<string[]>([]);
-  const [newTag, setNewTag] = useState("");
-  const [allTags, setAllTags] = useState<string[]>([]);
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
-  const [toast, setToast] = useState<ToastState>({ open: false, message: "", type: "normal" });
-  const [selectedIndex, setSelectedIndex] = useState<number>(-1);
-  const [showImportModal, setShowImportModal] = useState(false);
-  const [importText, setImportText] = useState("");
-  const [importMerge, setImportMerge] = useState(true);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [autocompleteEnabled, setAutocompleteEnabled] = useState(true);
-  const [careerAutofillEnabled, setCareerAutofillEnabled] = useState(true);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  // undefined = closed, null = new macro
+  const [editing, setEditing] = useState<Macro | null | undefined>(undefined);
+  const [deleteTarget, setDeleteTarget] = useState<Macro | null>(null);
+  const [currentHost, setCurrentHost] = useState<string | null>(null);
+  const [activeTabId, setActiveTabId] = useState<number | null>(null);
+  const [isFilling, setIsFilling] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const showToast = useCallback((message: string, type: "positive" | "negative" | "normal" = "normal") => {
-    setToast({ open: true, message, type });
-    setTimeout(() => setToast({ open: false, message: "", type: "normal" }), 3000);
+  const { showToast, toastNode } = useToast();
+  const { settings, patch, setSiteBlocked } = useSettings((msg) => showToast(msg, "negative"));
+  const modalOpen = editing !== undefined || deleteTarget !== null;
+  // null until loaded
+  const [filterEnabled, setFilterEnabled] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    getLfSettings().then((s) => setFilterEnabled(s.enabled));
+    return onLfSettingsChanged((s) => setFilterEnabled(s.enabled));
+  }, []);
+
+  const [filterStats, setFilterStats] = useState<FilterStats | null>(null);
+  const [jtOffline, setJtOffline] = useState(false);
+
+  useEffect(() => {
+    Promise.all([getLfSettings(), getAppliedIndex()]).then(([s, index]) => setJtOffline(s.jobTracker.enabled && !!index?.offlineSince));
+  }, []);
+
+  useEffect(() => {
+    setFilterStats(null);
+    if (activeTabId === null || !filterEnabled || !currentHost || !isLinkedInHost(currentHost)) return;
+    // Only LinkedIn job pages answer; elsewhere, or before the content script loads, there's nothing to show.
+    chrome.tabs
+      .sendMessage(activeTabId, { type: LF_MESSAGES.STATS }, { frameId: 0 })
+      .then((stats: FilterStats | undefined) => setFilterStats(stats ?? null))
+      .catch(() => undefined);
+  }, [activeTabId, currentHost, filterEnabled]);
+
+  const setFilter = (enabled: boolean) => {
+    setFilterEnabled(enabled);
+    updateLfSettings({ enabled }).catch((error) => {
+      console.error("Error saving job filter settings:", error);
+      showToast("Failed to save settings", "negative");
+      setFilterEnabled(!enabled);
+    });
+  };
+
+  const loadMacros = useCallback(async () => {
+    const [m, t] = await Promise.all([getAllMacros(), getAllTags()]);
+    setMacros(m);
+    setAllTags(t);
   }, []);
 
   useEffect(() => {
     loadMacros();
-    loadTags();
-    loadSettings();
-  }, []);
+    const onChange = (_: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area === "local") loadMacros();
+    };
+    chrome.storage.onChanged.addListener(onChange);
+    return () => chrome.storage.onChanged.removeListener(onChange);
+  }, [loadMacros]);
 
   useEffect(() => {
-    const handleStorageChange = () => {
-      loadMacros();
-      loadTags();
-    };
-    chrome.storage.onChanged.addListener(handleStorageChange);
-    return () => {
-      chrome.storage.onChanged.removeListener(handleStorageChange);
-    };
+    // Popups sometimes ignore autoFocus while the window is still opening.
+    const t = window.setTimeout(() => searchInputRef.current?.focus(), 60);
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+      if (tab?.id !== undefined) setActiveTabId(tab.id);
+      try {
+        const url = new URL(tab?.url ?? "");
+        if (url.protocol === "http:" || url.protocol === "https:") setCurrentHost(normalizeHost(url.hostname));
+      } catch {
+        // chrome://, new tab, etc. have no usable hostname
+      }
+    });
+    return () => window.clearTimeout(t);
   }, []);
 
   const filteredMacros = useMemo(() => {
-    let filtered = macros.filter((macro) => {
-      const matchesSearch =
-        searchQuery === "" ||
-        macro.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        macro.content.toLowerCase().includes(searchQuery.toLowerCase());
-      const matchesTags =
-        selectedTags.length === 0 ||
-        selectedTags.every((tag) => macro.tags.includes(tag));
-      return matchesSearch && matchesTags;
-    });
-
-    filtered = [...filtered].sort((a, b) => {
-      if (sortOrder === "usage") {
-        const aCount = a.usageCount || 0;
-        const bCount = b.usageCount || 0;
-        return bCount - aCount;
-      } else if (sortOrder === "recent") {
-        const aLast = a.lastUsed || a.createdAt;
-        const bLast = b.lastUsed || b.createdAt;
-        return bLast - aLast;
-      } else {
-        return a.name.localeCompare(b.name);
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = macros.filter(
+      (m) =>
+        (q === "" || m.name.toLowerCase().includes(q) || m.content.toLowerCase().includes(q)) &&
+        selectedTags.every((t) => m.tags.includes(t))
+    );
+    return filtered.sort((a, b) => {
+      if (q) {
+        // Name matches first while searching, so Enter picks the obvious one.
+        const rank = (m: Macro) => (m.name.toLowerCase().startsWith(q) ? 0 : m.name.toLowerCase().includes(q) ? 1 : 2);
+        const diff = rank(a) - rank(b);
+        if (diff) return diff;
       }
+      if (sortOrder === "usage") return (b.usageCount || 0) - (a.usageCount || 0);
+      if (sortOrder === "recent") return (b.lastUsed || b.createdAt) - (a.lastUsed || a.createdAt);
+      return a.name.localeCompare(b.name);
     });
-
-    return filtered;
   }, [macros, searchQuery, selectedTags, sortOrder]);
+
+  useEffect(() => setSelectedIndex(0), [searchQuery, selectedTags, sortOrder]);
+
+  useEffect(() => {
+    listRef.current?.querySelector(`[data-index="${selectedIndex}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [selectedIndex]);
+
+  const handleCopyMacro = useCallback(
+    async (macro: Macro) => {
+      try {
+        await navigator.clipboard.writeText(await processMacroVariables(macro.content));
+        await incrementMacroUsage(macro.id);
+        showToast(`Copied “${macro.name}”`, "positive");
+      } catch (error) {
+        console.error("Error copying macro:", error);
+        showToast("Failed to copy macro to clipboard", "negative");
+      }
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "n") {
+      if (modalOpen) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        if (!isDialogOpen) handleOpenDialog();
+        setEditing(null);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+      if ((mod && e.key.toLowerCase() === "f") || (e.key === "/" && !isTypingTarget(e.target))) {
         e.preventDefault();
         searchInputRef.current?.focus();
+        searchInputRef.current?.select();
         return;
       }
-      if (e.key === "Escape") {
-        if (isDialogOpen) handleCloseDialog();
-        if (showImportModal) setShowImportModal(false);
-        if (deleteConfirmId) setDeleteConfirmId(null);
+      if (e.key === "Escape" && searchQuery) {
+        e.preventDefault();
+        setSearchQuery("");
         return;
       }
-      if (isDialogOpen || showImportModal || deleteConfirmId) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIndex((prev) => Math.min(prev + 1, filteredMacros.length - 1));
+        setSelectedIndex((i) => Math.min(i + 1, filteredMacros.length - 1));
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSelectedIndex((prev) => Math.max(prev - 1, -1));
+        setSelectedIndex((i) => Math.max(i - 1, 0));
         return;
       }
-      if (e.key === "Enter" && selectedIndex >= 0 && selectedIndex < filteredMacros.length) {
+      const selected = filteredMacros[selectedIndex];
+      if (!selected) return;
+      if (e.key === "Enter" && (e.target === searchInputRef.current || !isTypingTarget(e.target))) {
         e.preventDefault();
-        handleCopyMacro(filteredMacros[selectedIndex]);
+        handleCopyMacro(selected);
         return;
       }
-      if (e.key === "Delete" && selectedIndex >= 0 && selectedIndex < filteredMacros.length) {
+      if (e.key === "Delete" && !isTypingTarget(e.target)) {
         e.preventDefault();
-        setDeleteConfirmId(filteredMacros[selectedIndex].id);
-        return;
+        setDeleteTarget(selected);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [filteredMacros, selectedIndex, isDialogOpen, showImportModal, deleteConfirmId]);
+  }, [filteredMacros, selectedIndex, modalOpen, searchQuery, handleCopyMacro]);
 
-  const loadMacros = async () => {
-    const loadedMacros = await getAllMacros();
-    setMacros(loadedMacros);
-  };
-
-  const loadTags = async () => {
-    const tags = await getAllTags();
-    setAllTags(tags);
-  };
-
-  const loadSettings = async () => {
-    const result = await chrome.storage.sync.get([
-      "autocompleteEnabled",
-      "careerAutofillEnabled",
-    ]);
-    setAutocompleteEnabled(result.autocompleteEnabled !== false);
-    setCareerAutofillEnabled(result.careerAutofillEnabled !== false);
-  };
-
-  const saveAutocompleteSetting = async (enabled: boolean) => {
-    await chrome.storage.sync.set({ autocompleteEnabled: enabled });
-    setAutocompleteEnabled(enabled);
-    showToast(enabled ? "Smart suggestions enabled" : "Smart suggestions disabled", "positive");
-  };
-
-  const saveCareerAutofillSetting = async (enabled: boolean) => {
-    await chrome.storage.sync.set({ careerAutofillEnabled: enabled });
-    setCareerAutofillEnabled(enabled);
-    showToast(enabled ? "Career autofill enabled" : "Career autofill disabled", "positive");
-  };
-
-  const handleOpenDialog = (macro?: Macro) => {
-    if (macro) {
-      setEditingMacro(macro);
-      setMacroName(macro.name);
-      setMacroContent(macro.content);
-      setMacroTags([...macro.tags]);
-    } else {
-      setEditingMacro(null);
-      setMacroName("");
-      setMacroContent("");
-      setMacroTags([]);
+  const handleDeleteMacro = async (macro: Macro) => {
+    setDeleteTarget(null);
+    try {
+      await deleteMacro(macro.id);
+      showToast("Macro deleted", "positive");
+    } catch {
+      showToast("Couldn't delete the macro", "negative");
     }
-    setIsDialogOpen(true);
-    setSelectedIndex(-1);
   };
 
-  const handleCloseDialog = () => {
-    setIsDialogOpen(false);
-    setEditingMacro(null);
-    setMacroName("");
-    setMacroContent("");
-    setMacroTags([]);
-    setNewTag("");
-  };
-
-  const handleSaveMacro = async () => {
-    if (!macroName.trim() || !macroContent.trim()) {
-      return;
-    }
-    const macroToSave = editingMacro
-      ? {
-        ...editingMacro,
-        name: macroName.trim(),
-        content: macroContent.trim(),
-        tags: macroTags,
-        updatedAt: Date.now(),
+  // Manual fill works regardless of autofillMode; fails on pages without the content script.
+  const handleFillPage = async () => {
+    if (activeTabId === null) return;
+    setIsFilling(true);
+    try {
+      const res = (await chrome.tabs.sendMessage(activeTabId, {
+        type: CAREER_AUTOFILL_MESSAGES.FILL_NOW,
+      })) as CareerAutofillFillResponse | undefined;
+      const filled = res?.filled ?? 0;
+      if (filled > 0) {
+        showToast(`Filled ${filled} field${filled === 1 ? "" : "s"}`, "positive", {
+          label: "Undo",
+          onClick: async () => {
+            try {
+              await chrome.tabs.sendMessage(activeTabId, { type: CAREER_AUTOFILL_MESSAGES.UNDO });
+              showToast("Autofill undone");
+            } catch {
+              showToast("Couldn't undo on this page", "negative");
+            }
+          },
+        });
+      } else {
+        showToast("No matching fields on this page");
       }
-      : createMacro(macroName.trim(), macroContent.trim(), macroTags);
-    await saveMacro(macroToSave);
-    showToast(editingMacro ? "Macro updated successfully" : "Macro created successfully", "positive");
-    handleCloseDialog();
-  };
-
-  const handleDeleteMacro = async (id: string) => {
-    await deleteMacro(id);
-    showToast("Macro deleted successfully", "positive");
-    setDeleteConfirmId(null);
-    setSelectedIndex(-1);
-  };
-
-  const handleDuplicateMacro = async (macro: Macro) => {
-    const duplicated = createMacro(
-      `Copy of ${macro.name}`,
-      macro.content,
-      [...macro.tags]
-    );
-    await saveMacro(duplicated);
-    showToast("Macro duplicated successfully", "positive");
-  };
-
-  const handleCopyMacro = async (macro: Macro) => {
-    try {
-      const processedContent = await processMacroVariables(macro.content);
-      await navigator.clipboard.writeText(processedContent);
-      await incrementMacroUsage(macro.id);
-      showToast(`Macro "${macro.name}" copied to clipboard`, "positive");
-    } catch (error) {
-      console.error("Error copying macro:", error);
-      showToast("Failed to copy macro to clipboard", "negative");
+    } catch {
+      showToast("Can't fill on this page", "negative");
+    } finally {
+      setIsFilling(false);
     }
   };
 
-  const handleExport = async () => {
-    try {
-      const json = await exportMacros();
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `macros-${new Date().toISOString().split("T")[0]}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast("Macros exported successfully", "positive");
-    } catch (error) {
-      console.error("Error exporting macros:", error);
-      showToast("Failed to export macros", "negative");
-    }
-  };
+  const toggleTag = (tag: string) =>
+    setSelectedTags((tags) => (tags.includes(tag) ? tags.filter((t) => t !== tag) : [...tags, tag]));
 
-  const handleImport = async () => {
-    try {
-      const count = await importMacros(importText, importMerge);
-      showToast(`Imported ${count} macro(s) successfully`, "positive");
-      setShowImportModal(false);
-      setImportText("");
-      await loadMacros();
-    } catch (error) {
-      console.error("Error importing macros:", error);
-      showToast("Failed to import macros. Check the JSON format.", "negative");
-    }
-  };
-
-  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const text = event.target?.result as string;
-        setImportText(text);
-      };
-      reader.readAsText(file);
-    }
-  };
-
-  const handleAddTag = () => {
-    if (newTag.trim() && !macroTags.includes(newTag.trim())) {
-      setMacroTags([...macroTags, newTag.trim()]);
-      setNewTag("");
-    }
-  };
-
-  const handleRemoveTag = (tagToRemove: string) => {
-    setMacroTags(macroTags.filter((tag) => tag !== tagToRemove));
-  };
-
-  const handleTagFilter = (tag: string) => {
-    if (selectedTags.includes(tag)) {
-      setSelectedTags(selectedTags.filter((t) => t !== tag));
-    } else {
-      setSelectedTags([...selectedTags, tag]);
-    }
-  };
+  const trigger = TRIGGER_OPTIONS.find((o) => o.value === settings.autocompleteTrigger);
 
   return (
-    <div className="app-container">
-      {/* Header */}
-      <div className="header">
-        <div className="header-top">
-          <h1 className="header-title">Macros</h1>
-          <div className="header-actions">
-            <button
-              className="icon-btn"
-              onClick={handleExport}
-              title="Export macros"
-            >
-              <svg viewBox="0 0 16 16" fill="none">
-                <path d="M8 2L8 10M8 10L5 7M8 10L11 7M3 10L3 13L13 13L13 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </button>
-            <button
-              className="icon-btn"
-              onClick={() => setShowImportModal(true)}
-              title="Import macros"
-            >
-              <svg viewBox="0 0 16 16" fill="none">
-                <path d="M8 6L8 14M8 14L5 11M8 14L11 11M3 6L3 3L13 3L13 6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </button>
-            <button
-              className="icon-btn"
-              onClick={() => setShowSettingsModal(true)}
-              title="Settings"
-            >
-              <svg viewBox="0 0 16 16" fill="none">
-                <circle cx="8" cy="8" r="1.5" fill="currentColor" />
-                <path d="M8 4V2M8 14V12M12 8H14M2 8H4M11.314 4.686L12.728 3.272M3.272 12.728L4.686 11.314M11.314 11.314L12.728 12.728M3.272 3.272L4.686 4.686" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
-            </button>
-          </div>
+    <div className="app">
+      <header className="header">
+        <Brand size={22} />
+        <div className="header-actions">
+          <button
+            type="button"
+            className="sk-btn sk-btn-primary sk-btn-sm"
+            onClick={() => setEditing(null)}
+            title="New macro (Ctrl+N)"
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+            </svg>
+            New
+          </button>
+          <button
+            type="button"
+            className="sk-btn sk-btn-ghost sk-btn-sm sk-icon-btn"
+            onClick={() => openOptions("suggestions")}
+            title="Settings"
+            aria-label="Settings"
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6.7 1.5h2.6l.4 1.9 1.3.7 1.8-.7 1.3 2.3-1.4 1.3v1.5l1.4 1.3-1.3 2.3-1.8-.7-1.3.7-.4 1.9H6.7l-.4-1.9-1.3-.7-1.8.7-1.3-2.3L3.3 8.8V7.2L1.9 5.9l1.3-2.3 1.8.7 1.3-.7z"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinejoin="round"
+              />
+              <circle cx="8" cy="8" r="2" stroke="currentColor" strokeWidth="1.25" />
+            </svg>
+          </button>
         </div>
-        <div className="search-wrapper">
-          <svg className="search-icon" viewBox="0 0 16 16" fill="none">
-            <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.5" />
-            <path d="M11 11L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          </svg>
-          <input
-            ref={searchInputRef}
-            type="text"
-            className="search-input"
-            placeholder="Search macros..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
+      </header>
+
+      {/* Current site */}
+      <section className="site sk-card" aria-label="This site">
+        <div className="site-top">
+          <span className={`site-dot ${currentHost ? "live" : ""}`} aria-hidden="true" />
+          <span className="site-host" title={currentHost ?? undefined}>
+            {currentHost ?? "No website in this tab"}
+          </span>
+          <button
+            type="button"
+            className={`mode-pill mode-${settings.autocompleteTrigger}`}
+            onClick={() => openOptions("suggestions")}
+            title="When suggestions open. Click to change"
+          >
+            {trigger?.pill}
+          </button>
         </div>
-        {allTags.length > 0 && (
-          <div className="filters">
-            {allTags.map((tag: string) => (
-              <div
-                key={tag}
-                className={`filter-chip ${selectedTags.includes(tag) ? "active" : ""}`}
-                onClick={() => handleTagFilter(tag)}
-              >
-                {tag}
-                {selectedTags.includes(tag) && (
+        {currentHost && (
+          <div className="site-toggles">
+            <div className="site-toggle">
+              <span>Suggestions here</span>
+              <Switch
+                label="Suggestions on this site"
+                checked={!isSiteBlocked(settings.autocompleteBlockedSites, currentHost)}
+                disabled={settings.autocompleteTrigger === "off"}
+                onChange={(on) => setSiteBlocked("autocompleteBlockedSites", currentHost, !on)}
+              />
+            </div>
+            <div className="site-toggle">
+              <span>Autofill here</span>
+              <Switch
+                label="Autofill on this site"
+                checked={!isSiteBlocked(settings.autofillBlockedSites, currentHost)}
+                disabled={settings.autofillMode === "off"}
+                onChange={(on) => setSiteBlocked("autofillBlockedSites", currentHost, !on)}
+              />
+            </div>
+            {isLinkedInHost(currentHost) && (
+              <div className="site-toggle wide">
+                <span className="job-legend">
+                  Color-code jobs
+                  <span
+                    className="job-dot"
+                    style={{ background: settings.jobHighlightViewedColor }}
+                    title="Viewed"
+                    role="img"
+                    aria-label="Viewed"
+                  />
+                  <span
+                    className="job-dot"
+                    style={{ background: settings.jobHighlightAppliedColor }}
+                    title="Applied"
+                    role="img"
+                    aria-label="Applied"
+                  />
                   <button
-                    className="filter-chip-remove"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleTagFilter(tag);
-                    }}
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm job-colors-btn"
+                    onClick={() => openOptions("linkedin")}
+                    title="Change job highlight colors"
                   >
-                    ×
+                    Colors
                   </button>
-                )}
+                </span>
+                <Switch
+                  label="Color-code viewed and applied LinkedIn jobs"
+                  checked={settings.jobHighlightEnabled}
+                  onChange={(jobHighlightEnabled) => patch({ jobHighlightEnabled })}
+                />
               </div>
-            ))}
+            )}
+            {isLinkedInHost(currentHost) && (
+              <div className="site-toggle wide">
+                <span className="job-legend">
+                  Filter jobs
+                  <button
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm job-colors-btn"
+                    onClick={() => openOptions("linkedin")}
+                    title="Edit job filter rules"
+                  >
+                    Rules
+                  </button>
+                </span>
+                <Switch
+                  label="Filter LinkedIn jobs: dim or hide jobs that don't fit"
+                  checked={!!filterEnabled}
+                  disabled={filterEnabled === null}
+                  onChange={setFilter}
+                />
+              </div>
+            )}
+            {filterStats && (
+              <p className="job-stats" aria-live="polite">
+                {filterStats.processed} jobs checked · {filterStats.dimmed} dimmed · {filterStats.hidden} hidden ·{" "}
+                {filterStats.collapsed} collapsed · {filterStats.highlighted} highlighted
+              </p>
+            )}
+            {jtOffline && isLinkedInHost(currentHost) && (
+              <p className="job-stats">Job Tracker offline · using the last copy</p>
+            )}
+            {isLinkedInHost(currentHost) && <LinkedInPresets />}
           </div>
+        )}
+        <div className="site-actions">
+          {currentHost && (
+            <button
+              type="button"
+              className="sk-btn sk-btn-soft sk-btn-sm fill-btn"
+              onClick={handleFillPage}
+              disabled={isFilling || activeTabId === null}
+              title="Fill profile fields on this page now"
+            >
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+              </svg>
+              {isFilling ? "Filling…" : "Fill this page"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="sk-btn sk-btn-sm"
+            onClick={() => openOptions("profile")}
+            title="Edit your autofill profile, resume and cover letter"
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="5.5" r="2.75" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M2.75 13.5C3.5 11 5.5 9.75 8 9.75s4.5 1.25 5.25 3.75" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+            Profile
+          </button>
+        </div>
+      </section>
+
+      {/* Search */}
+      <div className="search">
+        <svg className="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.5" />
+          <path d="M11 11L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+        <input
+          ref={searchInputRef}
+          type="text"
+          className="sk-input search-input"
+          placeholder="Search macros…"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          autoFocus
+          spellCheck={false}
+          aria-label="Search macros"
+          aria-controls="macro-list"
+          aria-activedescendant={filteredMacros[selectedIndex] ? `macro-${filteredMacros[selectedIndex].id}` : undefined}
+        />
+        {searchQuery ? (
+          <button
+            type="button"
+            className="search-clear"
+            onClick={() => {
+              setSearchQuery("");
+              searchInputRef.current?.focus();
+            }}
+            aria-label="Clear search"
+          >
+            ×
+          </button>
+        ) : (
+          <span className="search-kbd">
+            <Kbd>/</Kbd>
+          </span>
         )}
       </div>
 
-      {/* Controls */}
-      <div className="controls">
+      <div className="toolbar">
+        <div className="tag-filters">
+          {allTags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              className={`tag-filter ${selectedTags.includes(tag) ? "active" : ""}`}
+              onClick={() => toggleTag(tag)}
+              aria-pressed={selectedTags.includes(tag)}
+            >
+              #{tag}
+            </button>
+          ))}
+        </div>
         <select
-          className="sort-select"
+          className="sk-select"
           value={sortOrder}
           onChange={(e) => setSortOrder(e.target.value as SortOrder)}
+          aria-label="Sort macros"
         >
-          <option value="alphabetical">A-Z</option>
-          <option value="usage">Most Used</option>
+          <option value="alphabetical">A–Z</option>
+          <option value="usage">Most used</option>
           <option value="recent">Recent</option>
         </select>
-        <button className="new-btn" onClick={() => handleOpenDialog()}>
-          + New
-        </button>
       </div>
 
-      {/* Macro List */}
-      <div className="macro-list-container" ref={listRef}>
+      {/* Macro list */}
+      <div className="list" ref={listRef} id="macro-list" role="listbox" aria-label="Macros">
         {filteredMacros.length === 0 ? (
-          <div className="empty-state">
-            <div className="empty-state-icon">
-              <svg viewBox="0 0 64 64" fill="none">
-                <rect x="16" y="16" width="32" height="32" rx="4" stroke="currentColor" strokeWidth="2" />
-                <path d="M24 28L28 32L40 20" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </div>
-            <div className="empty-state-title">
-              {macros.length === 0 ? "No macros yet" : "No matches"}
-            </div>
-            <div className="empty-state-text">
+          <div className="empty">
+            <div className="empty-title">{macros.length === 0 ? "No macros yet" : "No matches"}</div>
+            <p className="sk-hint">
               {macros.length === 0
-                ? "Create your first macro to get started"
-                : "Try adjusting your search or filters"}
-            </div>
+                ? "Save text you type often and expand it anywhere."
+                : "Try a different search or clear the tag filters."}
+            </p>
             {macros.length === 0 && (
-              <button className="new-btn" onClick={() => handleOpenDialog()}>
-                Create Macro
+              <button type="button" className="sk-btn sk-btn-primary" onClick={() => setEditing(null)}>
+                Create your first macro
               </button>
             )}
           </div>
         ) : (
-          <div className="macro-list">
-            {filteredMacros.map((macro: Macro, index: number) => (
-              <div
-                key={macro.id}
-                className={`macro-card ${selectedIndex === index ? "selected" : ""}`}
-              >
-                <div onClick={() => handleCopyMacro(macro)}>
-                  <div className="macro-card-header">
-                    <h3 className="macro-name">{macro.name}</h3>
-                    {macro.usageCount !== undefined && macro.usageCount > 0 && (
-                      <span className="macro-usage">{macro.usageCount}</span>
-                    )}
-                  </div>
-                  <div className="macro-content">{macro.content}</div>
-                  <div className="macro-footer">
-                    {macro.tags.length > 0 && (
-                      <div className="macro-tags">
-                        {macro.tags.slice(0, 2).map((tag) => (
-                          <span key={tag} className="macro-tag">{tag}</span>
-                        ))}
-                        {macro.tags.length > 2 && (
-                          <span className="macro-tag">+{macro.tags.length - 2}</span>
-                        )}
-                      </div>
-                    )}
-                    <div className="macro-actions">
-                      <button
-                        className="macro-action-btn edit"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenDialog(macro);
-                        }}
-                        title="Edit"
-                      >
-                        <svg viewBox="0 0 16 16" fill="none">
-                          <path d="M11.333 2.00001C11.5084 1.82464 11.7163 1.68576 11.9448 1.59197C12.1733 1.49818 12.4176 1.45142 12.6643 1.45468C12.911 1.45794 13.1541 1.51115 13.3795 1.61119C13.6049 1.71123 13.8078 1.8558 13.9762 2.03715C14.1446 2.2185 14.2747 2.43258 14.3589 2.66618C14.4431 2.89978 14.4794 3.14808 14.4654 3.39574C14.4514 3.6434 14.3874 3.88524 14.2777 4.10667C14.168 4.3281 14.0151 4.5245 13.828 4.68401L13.333 5.17901L10.828 2.67401L11.333 2.00001ZM9.885 3.44701L2.333 11H4.333V13H6.333V11H8.333L9.885 3.44701Z" fill="currentColor" />
-                        </svg>
-                      </button>
-                      <button
-                        className="macro-action-btn delete"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteConfirmId(macro.id);
-                        }}
-                        title="Delete"
-                      >
-                        <svg viewBox="0 0 16 16" fill="none">
-                          <path d="M6.5 1.5C6.5 1.22386 6.72386 1 7 1H9C9.27614 1 9.5 1.22386 9.5 1.5V2.5H12.5C12.7761 2.5 13 2.72386 13 3C13 3.27614 12.7761 3.5 12.5 3.5H3.5C3.22386 3.5 3 3.27614 3 3C3 2.72386 3.22386 2.5 3.5 2.5H6.5V1.5ZM4.5 4.5H11.5L11.1464 12.8536C11.1133 13.4079 10.6579 13.85 10.1036 13.85H5.89645C5.34207 13.85 4.88672 13.4079 4.85355 12.8536L4.5 4.5Z" fill="currentColor" />
-                        </svg>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Toast */}
-      {toast.open && (
-        <div className={`toast toast-${toast.type}`}>
-          {toast.message}
-        </div>
-      )}
-
-      {/* Modals - Using simple overlays */}
-      {isDialogOpen && (
-        <div className="modal-overlay" onClick={handleCloseDialog}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <h2 style={{ marginTop: 0 }}>{editingMacro ? "Edit Macro" : "New Macro"}</h2>
-            <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-              <input
-                type="text"
-                placeholder="Macro Name"
-                value={macroName}
-                onChange={(e) => setMacroName(e.target.value)}
-                style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--border)", fontSize: "15px" }}
-                autoFocus
-              />
-              <textarea
-                placeholder="Content..."
-                value={macroContent}
-                onChange={(e) => setMacroContent(e.target.value)}
-                rows={6}
-                style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--border)", fontSize: "15px", fontFamily: "monospace", resize: "vertical" }}
-              />
-              <div>
-                <div style={{ fontSize: "12px", fontWeight: "600", marginBottom: "8px" }}>Variables:</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
-                  {AVAILABLE_VARIABLES.map((v) => (
-                    <span key={v.variable} style={{ fontSize: "10px", padding: "4px 8px", background: "var(--background)", borderRadius: "4px", fontFamily: "monospace" }} title={v.description}>
-                      {v.variable}
-                    </span>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: "14px", marginBottom: "8px" }}>Tags</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "8px" }}>
-                  {macroTags.map((tag) => (
-                    <span key={tag} style={{ display: "inline-flex", alignItems: "center", gap: "4px", padding: "4px 8px", background: "var(--accent)", color: "white", borderRadius: "16px", fontSize: "12px" }}>
-                      {tag}
-                      <button onClick={() => handleRemoveTag(tag)} style={{ background: "none", border: "none", color: "white", cursor: "pointer", padding: 0 }}>×</button>
-                    </span>
-                  ))}
-                </div>
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <input
-                    type="text"
-                    placeholder="Add tag"
-                    value={newTag}
-                    onChange={(e) => setNewTag(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        handleAddTag();
-                      }
+          filteredMacros.map((macro, index) => (
+            <div
+              key={macro.id}
+              id={`macro-${macro.id}`}
+              data-index={index}
+              role="option"
+              aria-selected={selectedIndex === index}
+              className={`macro ${selectedIndex === index ? "selected" : ""}`}
+              onClick={() => handleCopyMacro(macro)}
+              onMouseMove={() => selectedIndex !== index && setSelectedIndex(index)}
+              title="Click or press Enter to copy"
+            >
+              <div className="macro-head">
+                <span className="macro-name">{macro.name}</span>
+                {!!macro.usageCount && <span className="macro-usage">×{macro.usageCount}</span>}
+                <div className="macro-actions">
+                  <button
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm sk-icon-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditing(macro);
                     }}
-                    style={{ flex: 1, padding: "8px", borderRadius: "8px", border: "1px solid var(--border)", fontSize: "14px" }}
-                  />
-                  <button onClick={handleAddTag} style={{ padding: "8px 16px", background: "var(--accent)", color: "white", border: "none", borderRadius: "8px", cursor: "pointer" }}>
-                    Add
+                    title="Edit"
+                    aria-label={`Edit ${macro.name}`}
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M10.5 2.5l3 3L6 13H3v-3z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="sk-btn sk-btn-ghost sk-btn-sm sk-icon-btn danger"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDeleteTarget(macro);
+                    }}
+                    title="Delete"
+                    aria-label={`Delete ${macro.name}`}
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
                   </button>
                 </div>
               </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" }}>
-                <button onClick={handleCloseDialog} style={{ padding: "8px 16px", background: "transparent", border: "1px solid var(--border)", borderRadius: "8px", cursor: "pointer" }}>
-                  Cancel
-                </button>
-                <button onClick={handleSaveMacro} disabled={!macroName.trim() || !macroContent.trim()} style={{ padding: "8px 16px", background: "var(--accent)", color: "white", border: "none", borderRadius: "8px", cursor: "pointer", opacity: (!macroName.trim() || !macroContent.trim()) ? 0.5 : 1 }}>
-                  {editingMacro ? "Save" : "Create"}
-                </button>
-              </div>
+              <div className="macro-content">{macro.content}</div>
+              {macro.tags.length > 0 && (
+                <div className="macro-tags">
+                  {macro.tags.slice(0, 3).map((tag) => (
+                    <span key={tag} className="macro-tag">
+                      #{tag}
+                    </span>
+                  ))}
+                  {macro.tags.length > 3 && <span className="macro-tag">+{macro.tags.length - 3}</span>}
+                </div>
+              )}
             </div>
-          </div>
-        </div>
+          ))
+        )}
+      </div>
+
+      <footer className="footer">
+        <span>
+          <Kbd>↑↓</Kbd> select <Kbd>↵</Kbd> copy
+        </span>
+        <span>
+          <Kbd>{BRAND.shortcutHint}</Kbd> in any field
+        </span>
+      </footer>
+
+      {toastNode}
+
+      {editing !== undefined && (
+        <MacroEditor
+          macro={editing}
+          onClose={() => {
+            setEditing(undefined);
+            searchInputRef.current?.focus();
+          }}
+          onSaved={(msg) => showToast(msg, "positive")}
+          onError={(msg) => showToast(msg, "negative")}
+        />
       )}
 
-      {showImportModal && (
-        <div className="modal-overlay" onClick={() => { setShowImportModal(false); setImportText(""); }}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <h2 style={{ marginTop: 0 }}>Import Macros</h2>
-            <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-              <input type="file" accept=".json" onChange={handleImportFile} style={{ fontSize: "14px" }} />
-              <textarea
-                placeholder="Paste JSON here..."
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-                rows={8}
-                style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--border)", fontSize: "14px", fontFamily: "monospace" }}
-              />
-              <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "14px" }}>
-                <input type="checkbox" checked={importMerge} onChange={(e) => setImportMerge(e.target.checked)} />
-                Merge with existing macros
-              </label>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-                <button onClick={() => { setShowImportModal(false); setImportText(""); }} style={{ padding: "8px 16px", background: "transparent", border: "1px solid var(--border)", borderRadius: "8px", cursor: "pointer" }}>
-                  Cancel
-                </button>
-                <button onClick={handleImport} disabled={!importText.trim()} style={{ padding: "8px 16px", background: "var(--accent)", color: "white", border: "none", borderRadius: "8px", cursor: "pointer", opacity: !importText.trim() ? 0.5 : 1 }}>
-                  Import
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {deleteConfirmId && (
-        <div className="modal-overlay" onClick={() => setDeleteConfirmId(null)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <h2 style={{ marginTop: 0 }}>Delete Macro</h2>
-            <p>Are you sure you want to delete this macro?</p>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" }}>
-              <button onClick={() => setDeleteConfirmId(null)} style={{ padding: "8px 16px", background: "transparent", border: "1px solid var(--border)", borderRadius: "8px", cursor: "pointer" }}>
-                Cancel
-              </button>
-              <button onClick={() => deleteConfirmId && handleDeleteMacro(deleteConfirmId)} style={{ padding: "8px 16px", background: "var(--danger)", color: "white", border: "none", borderRadius: "8px", cursor: "pointer" }}>
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showSettingsModal && (
-        <div className="modal-overlay" onClick={() => setShowSettingsModal(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <h2 style={{ marginTop: 0 }}>Settings</h2>
-            <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <div>
-                  <div style={{ fontWeight: "500", marginBottom: "4px" }}>Auto-suggest & Tab Completion</div>
-                  <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>Show macro suggestions as you type</div>
-                </div>
-                <input type="checkbox" checked={autocompleteEnabled} onChange={(e) => saveAutocompleteSetting(e.target.checked)} style={{ width: "20px", height: "20px", cursor: "pointer" }} />
-              </div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <div>
-                  <div style={{ fontWeight: "500", marginBottom: "4px" }}>Career Autofill</div>
-                  <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>Auto-fill job application forms when detected</div>
-                </div>
-                <input type="checkbox" checked={careerAutofillEnabled} onChange={(e) => saveCareerAutofillSetting(e.target.checked)} style={{ width: "20px", height: "20px", cursor: "pointer" }} />
-              </div>
-              <div style={{ marginTop: "8px", paddingTop: "16px", borderTop: "1px solid var(--border)" }}>
-                <div style={{ fontSize: "12px", fontWeight: "600", marginBottom: "8px" }}>Features:</div>
-                <div style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: "1.6" }}>
-                  • Type macro name and press Tab to expand<br />
-                  • See suggestions in a floating overlay<br />
-                  • Context-aware suggestions based on field type<br />
-                  • Keyboard navigation (Arrow keys, Enter, Esc)
-                </div>
-              </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "16px" }}>
-                <button onClick={() => setShowSettingsModal(false)} style={{ padding: "8px 16px", background: "transparent", border: "1px solid var(--border)", borderRadius: "8px", cursor: "pointer" }}>
-                  Close
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      {deleteTarget && (
+        <ConfirmDialog
+          title="Delete macro"
+          message={`Delete “${deleteTarget.name}”? This can't be undone.`}
+          confirmLabel="Delete"
+          onConfirm={() => handleDeleteMacro(deleteTarget)}
+          onCancel={() => setDeleteTarget(null)}
+        />
       )}
     </div>
   );

@@ -1,0 +1,53 @@
+/* Snapkey design tokens — generated mirror of tokens.ts (keep in sync). */
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap");
+
+:root {
+  --sk-font: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --sk-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  --sk-radius-sm: 8px;
+  --sk-radius-md: 12px;
+  --sk-radius-lg: 16px;
+  --sk-radius-pill: 999px;
+  --sk-gradient: linear-gradient(135deg, var(--sk-accent) 0%, var(--sk-accent-2) 100%);
+  --sk-bg: #0b0d12;
+  --sk-surface: #141821;
+  --sk-surface-2: #1c2130;
+  --sk-glass: rgba(20, 24, 33, 0.78);
+  --sk-border: rgba(255, 255, 255, 0.08);
+  --sk-border-strong: rgba(255, 255, 255, 0.16);
+  --sk-text: #e8ebf2;
+  --sk-text-muted: #8b93a7;
+  --sk-accent: #7c5cff;
+  --sk-accent-2: #22d3ee;
+  --sk-accent-text: #ffffff;
+  --sk-accent-soft: rgba(124, 92, 255, 0.16);
+  --sk-success: #34d399;
+  --sk-danger: #f87171;
+  --sk-warning: #fbbf24;
+  --sk-shadow: 0 12px 40px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+ 
+}
+@media (prefers-color-scheme: light) {
+  :root {
+  --sk-bg: #f6f7fb;
+  --sk-surface: #ffffff;
+  --sk-surface-2: #eef0f6;
+  --sk-glass: rgba(255, 255, 255, 0.82);
+  --sk-border: rgba(15, 18, 30, 0.08);
+  --sk-border-strong: rgba(15, 18, 30, 0.16);
+  --sk-text: #12151f;
+  --sk-text-muted: #5d6578;
+  --sk-accent: #6a48ff;
+  --sk-accent-2: #0891b2;
+  --sk-accent-text: #ffffff;
+  --sk-accent-soft: rgba(106, 72, 255, 0.10);
+  --sk-success: #059669;
+  --sk-danger: #dc2626;
+  --sk-warning: #d97706;
+  --sk-shadow: 0 12px 40px rgba(15, 18, 30, 0.14), 0 2px 8px rgba(15, 18, 30, 0.08);
+ 
+}
+}
+
+:root { color-scheme: dark light; }
+body { background: var(--sk-bg); color: var(--sk-text); font-family: var(--sk-font); }

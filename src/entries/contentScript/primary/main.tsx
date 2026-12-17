@@ -1,10 +1,7 @@
 import "../../enableDevHmr";
-import React from "react";
-import ReactDOM from "react-dom/client";
-import renderContent from "../renderContent";
-import App from "./App";
 import { initializeAutocomplete } from "../../../content/macroAutocomplete";
 import { initializeCareerAutofill } from "../../../content/careerAutofill";
+import { isLinkedInHost } from "../../../utils/jobHistory";
 
 // Initialize macro autocomplete system
 try {
@@ -18,10 +15,16 @@ initializeCareerAutofill().catch((error) => {
   console.error('Failed to initialize career autofill:', error);
 });
 
-renderContent(import.meta.PLUGIN_WEB_EXT_CHUNK_CSS_PATHS, (appRoot) => {
-  ReactDOM.createRoot(appRoot).render(
-    <React.StrictMode>
-      <App />
-    </React.StrictMode>
-  );
-});
+// LinkedIn job highlighting and filter. Loaded only on LinkedIn's top frame: this script runs in every frame of every page.
+if (window.top === window && isLinkedInHost(location.hostname)) {
+  import("../../../content/linkedinJobs")
+    .then(({ initializeLinkedInJobs }) => initializeLinkedInJobs())
+    .catch((error) => {
+      console.error('Failed to initialize LinkedIn jobs:', error);
+    });
+
+  // Dev builds only: log how LinkedIn's filter UI changes search params, to verify src/utils/linkedinUrl.ts
+  if (import.meta.env.MODE === "development") {
+    import("../../../content/linkedin/paramProbe").then(({ startParamProbe }) => startParamProbe());
+  }
+}
